@@ -90,6 +90,17 @@ Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero
 ./target/debug/proxy-rust --origin http://127.0.0.1:9000 --listen 127.0.0.1:8090 --strip-discontinuity
 ```
 
+### Stadium Box
+
+`box/python/stadium_box.py` keeps a live HLS stream on air over a bad network:
+
+- Pulls the stream ahead of time, retries, and resumes broken downloads where they stopped.
+- Repairs timestamps with `TsFixer` and republishes on a steady clock, a few seconds behind live (`--delay`).
+- Shows a "signal lost" card in the stream's own size and sound format when nothing arrives in time, so players keep playing.
+- Drops to a lower quality when the network slows, if the source offers one.
+- Keeps the last minutes in memory (`--buffer`) for instant replay as MP4 or MPEG-TS, starting on a keyframe.
+- Serves a crew page with the stream state, buffer, replay buttons and an event log.
+
 ### Rust
 
 - `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, PNG carrier v1, PixelVault v3 (SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, ChaCha20, Reed-Solomon FEC, RGB LSB stego), Stream Autopsy SHA-256 proof, and zero-FFmpeg H.264/AAC → fast-start MP4 remuxer (`avc1`/`avc3`, `edts`/`elst`)
@@ -233,6 +244,18 @@ Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero
 ./target/debug/proxy-rust --origin http://127.0.0.1:9000 --listen 127.0.0.1:8090 --strip-discontinuity
 ```
 
+### Stadium Box
+
+```bash
+python3 box/python/stadium_box.py --origin https://example.com/live/index.m3u8 --delay 10
+# Crew page:       http://127.0.0.1:8095/
+# Viewers' stream: http://127.0.0.1:8095/live/index.m3u8
+# Last 20 s:       http://127.0.0.1:8095/replay.mp4?seconds=20
+# 10 s, ending 30 s ago: http://127.0.0.1:8095/replay.mp4?seconds=10&ago=30
+```
+
+It has no login, so it listens on this computer only. Use `--host` to open it to a network you trust. It needs an unencrypted HLS source with H.264 video in MPEG-TS segments; the card and replay also expect AAC sound or none.
+
 ### Rust CLIs
 
 After `cargo build --workspace`:
@@ -336,6 +359,7 @@ repair/             timestamp repair and remux        (python/, rust/)
 encode/             PNG carrier packing               (python/, rust/)
 chaos/              StreamChaos fault injector        (python/, rust/)
 proxy/              Self-healing live HLS edge proxy  (python/, rust/)
+box/                Stadium box: bad-network recovery and instant replay  (python/, web/)
 web/                StreamDoctor Web Studio           (HTML/CSS/JS + raw WASM bridge)
 packages/
   stream-utils/     @streamstitch/stream-utils (Node 22.6+, no runtime deps)
@@ -406,6 +430,11 @@ Each item is ticked only once it runs and its tests pass.
 **PixelVault & Frame Steganography (Phase 6)**
 - [x] Pure-Rust SHA-256, HMAC-SHA256, ChaCha20, GF(256) Reed-Solomon RS(255, 223) with cross-block interleaving, `TIKTIKV2` resilient PNG carrier, and `STEG0001` invisible RGB LSB steganography (`crates/stream-core/src/vault.rs`)
 - [x] `encode-rust` `vault-pack`/`vault-unpack`/`stego-hide`/`stego-read` CLIs, WASM exports, interactive Web Studio "Corrupt & Recover" + "Invisible Message in Frame" labs, and end-to-end tests (`tests/test_vault.py`)
+
+**Stadium Box (Phase 7)**
+- [x] Bad-network recovery, signal-lost card, instant replay and crew page in Python (`box/python/stadium_box.py`, `tests/test_stadium_box.py`)
+- [ ] Rust port
+- [ ] Direct camera input (SRT/RTMP), without an HLS source in between
 
 ## Contributing
 

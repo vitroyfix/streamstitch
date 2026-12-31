@@ -144,3 +144,19 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Cause:** The line was placed at `currentTime / duration` of the packet range, which assumes every packet lasts equally long. A 64 s jump sits in one packet.
 
 **Fix:** Each side builds a clock from its own video DTS values (`buildClock`), mapping playback time to the packet of the frame on screen. The original's line now waits on the spike for the length of the freeze.
+
+### Stadium box: card sound overlapped the live sound
+
+**Symptom:** Every join with the "signal lost" card made the audio timestamps step back by 3 to 8 ms.
+
+**Cause:** AAC blocks last 21.3 ms, so one second of card held slightly more than one second of sound. A first fix that dropped audio PES units did nothing: ffmpeg had packed all 48 blocks into 4 units.
+
+**Fix:** The card's silence starts 45 ms late and ends 45 ms early.
+
+### Stadium box: slow to lower the quality
+
+**Symptom:** When the network fell below the stream's bitrate, the box took about 20 s to choose the lower quality and showed 10 s of card.
+
+**Cause:** The speed estimate was a plain moving average, so one very fast download outweighed many slow ones.
+
+**Fix:** A slower measurement replaces the estimate at once; a faster one only moves it part of the way. Building the card also moved to a background thread, because it delayed downloads at startup.

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stadium Box</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --bg:#0a0f1a; --card:#121a2a; --line:#24314a; --ink:#eef3fb; --dim:#9fb0c9; --ok:#34d399; --bad:#f87171; --warn:#fbbf24; }
+  * { box-sizing: border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:20px 16px 40px; display:grid; gap:16px; }
+  h1 { font-size:20px; margin:0; } h2 { font-size:15px; margin:0 0 10px; color:var(--dim); font-weight:600; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; min-width:0; }
+  #state { font-size:34px; font-weight:800; letter-spacing:.02em; }
+  #state[data-kind=ok] { color:var(--ok); } #state[data-kind=bad] { color:var(--bad); } #state[data-kind=warn] { color:var(--warn); }
+  .top { display:flex; flex-wrap:wrap; justify-content:space-between; gap:12px; align-items:center; }
+  .bar { height:14px; border-radius:7px; background:#1d2940; overflow:hidden; } .bar div { height:100%; width:0; background:var(--ok); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; } @media (max-width:760px) { .grid { grid-template-columns:1fr; } }
+  video { width:100%; aspect-ratio:16/9; background:#000; border-radius:8px; display:block; }
+  button, .link { font:inherit; font-weight:600; padding:12px 16px; border-radius:8px; border:1px solid var(--line); background:#1d2940; color:var(--ink); cursor:pointer; text-decoration:none; display:inline-block; }
+  button:hover, .link:hover { border-color:var(--dim); } button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
+  dl { display:grid; grid-template-columns:1fr auto; gap:6px 16px; margin:0; } dt { color:var(--dim); } dd { margin:0; font-variant-numeric:tabular-nums; text-align:right; }
+  ul { margin:0; padding:0; list-style:none; max-height:230px; overflow:auto; } li { padding:6px 0; border-top:1px solid var(--line); } li time { color:var(--dim); margin-right:10px; }
+  .dim { color:var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <div class="card top">
+    <div><h1>Stadium Box</h1><div class="dim" id="source"></div></div>
+    <div id="state" role="status">STARTING</div>
+  </div>
+  <div class="card">
+    <h2>Safety buffer: <span id="ready">0</span> s ready</h2>
+    <div class="bar"><div id="gauge"></div></div>
+  </div>
+  <div class="grid">
+    <div class="card">
+      <h2>What viewers see</h2>
+      <video id="live" muted autoplay playsinline controls hidden></video>
+      <p class="dim" id="live-note" hidden>This browser cannot play live HLS by itself. Open this link in VLC or Safari:<br><span id="live-url"></span></p>
+    </div>
+    <div class="card">
+      <h2>Instant replay (<span id="kept">0</span> s kept)</h2>
+      <div class="row">
+        <button data-seconds="10">Last 10 s</button><button data-seconds="20">Last 20 s</button><button data-seconds="30">Last 30 s</button>
+        <a class="link" id="save" download="replay.mp4" hidden>Save clip</a>
+      </div>
+      <video id="replay" controls playsinline></video>
+      <p class="dim" id="replay-note" role="status">Pick a length to replay.</p>
+    </div>
+    <div class="card"><h2>Health</h2><dl id="facts"></dl></div>
+    <div class="card"><h2>What happened</h2><ul id="events"></ul></div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const STATES = {
+  starting: ["STARTING", "warn"], on_air: ["ON AIR", "ok"], holding: ["SIGNAL LOST", "bad"],
+  ended: ["ENDED", "warn"], failed: ["BOX STOPPED", "bad"],
+};
+const LIVE_SEGMENTS_FIRST = 3; // players need a few segments before they start well
+let liveStarted = false, clipUrl = null;
+
+function showStatus(s) {
+  const [label, kind] = STATES[s.state] ?? [s.state, "warn"];
+  const shaky = s.state === "on_air" && s.network !== "ok";
+  $("state").textContent = shaky ? "ON AIR · USING BUFFER" : label;
+  $("state").dataset.kind = shaky ? "warn" : kind;
+  $("source").textContent = s.source;
+  $("ready").textContent = s.ready_sec;
+  $("gauge").style.width = `${Math.min(100, (100 * s.ready_sec) / s.delay_sec)}%`;
+  $("kept").textContent = Math.round(s.replay_sec);
+  const facts = [
+    ["Network speed", s.network_mbps ? `${s.network_mbps} Mbit/s` : "-"],
+    ["Stream quality", s.stream_mbps ? `${s.stream_mbps} Mbit/s` : "-"],
+    ["Time jumps repaired", s.jumps_repaired],
+    ["Outages covered", `${s.outages} (${Math.round(s.slate_seconds)} s of card)`],
+    ["Downloads resumed", s.downloads_resumed],
+    ["Segments lost or skipped", s.lost_segments + s.skipped_segments],
+  ];
+  $("facts").replaceChildren(...facts.flatMap(([k, v]) => {
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = k; dd.textContent = v;
+    return [dt, dd];
+  }));
+  $("events").replaceChildren(...s.events.map((e) => {
+    const li = document.createElement("li"), t = document.createElement("time");
+    t.textContent = new Date(e.time * 1000).toLocaleTimeString();
+    li.append(t, e.text);
+    return li;
+  }));
+  if (!liveStarted && s.live_segments >= LIVE_SEGMENTS_FIRST) startLive();
+  else if ($("live").error) playLive(); // a player that gave up gets a fresh start
+}
+
+function startLive() {
+  liveStarted = true;
+  const url = new URL("/live/index.m3u8", location.href).href;
+  $("live-url").textContent = url;
+  if ($("live").canPlayType("application/vnd.apple.mpegurl")) {
+    $("live").hidden = false;
+    playLive();
+  } else {
+    $("live-note").hidden = false;
+  }
+}
+
+function playLive() {
+  $("live").src = "/live/index.m3u8";
+  $("live").play().catch(() => {});
+}
+
+async function poll() {
+  try {
+    showStatus(await (await fetch("/status.json")).json());
+  } catch {
+    $("state").textContent = "BOX NOT REACHABLE";
+    $("state").dataset.kind = "bad";
+  }
+  setTimeout(poll, 1000);
+}
+
+async function replay(seconds) {
+  const buttons = document.querySelectorAll("button[data-seconds]");
+  buttons.forEach((b) => { b.disabled = true; });
+  const began = performance.now();
+  try {
+    const resp = await fetch(`/replay.mp4?seconds=${seconds}`);
+    if (!resp.ok) throw new Error((await resp.text()).trim());
+    if (clipUrl) URL.revokeObjectURL(clipUrl);
+    clipUrl = URL.createObjectURL(await resp.blob());
+    $("replay").src = clipUrl;
+    $("save").href = clipUrl;
+    $("save").hidden = false;
+    $("replay-note").textContent = `Ready in ${Math.round(performance.now() - began)} ms.`;
+    $("replay").play().catch(() => {});
+  } catch (err) {
+    $("replay-note").textContent = `No replay: ${err.message}`;
+  }
+  buttons.forEach((b) => { b.disabled = false; });
+}
+
+document.querySelectorAll("button[data-seconds]").forEach((b) => {
+  b.addEventListener("click", () => replay(Number(b.dataset.seconds)));
+});
+poll();
+</script>
+</body>
+</html>
