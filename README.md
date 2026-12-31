@@ -70,10 +70,22 @@ make web
 # → open http://127.0.0.1:8080
 ```
 
+### Live HLS Edge Proxy
+
+Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero-dependency Rust (`proxy-rust`) built on the constant-memory streaming `TsFixer`:
+
+- Maintains a per-channel `TsFixer` across `.ts` segments so discontinuities inside a segment or across segment boundaries are healed transparently at wire speed
+- Optional `--strip-discontinuity` removes `#EXT-X-DISCONTINUITY` tags from proxied `.m3u8` playlists
+- Exposes `/healthz` (JSON channel telemetry), `/metrics` (Prometheus exposition format), `POST /reset`, and per-segment `X-Streamstitch-*` response headers
+
+```sh
+./target/debug/proxy-rust --origin http://127.0.0.1:9000 --listen 127.0.0.1:8090 --strip-discontinuity
+```
+
 ### Rust
 
 - `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, PNG carrier codec, and zero-FFmpeg H.264/AAC → fast-start MP4 remuxer (`remux_ts_to_mp4`, `repair_and_remux_mp4`)
-- CLIs (built with `cargo build --workspace`): `inspect-rust` (supports `--audit` + `--strict`), `repair-rust` (supports `--mp4` and `--remux-only` with zero FFmpeg), `encode-rust`, `chaos-rust`
+- CLIs (built with `cargo build --workspace`): `inspect-rust` (supports `--audit` + `--strict`), `repair-rust` (supports `--mp4` and `--remux-only` with zero FFmpeg), `encode-rust`, `chaos-rust`, `proxy-rust`
 - `crates/stream-wasm` — thin `wasm-bindgen` wrapper verified on `wasm32-unknown-unknown` (`make wasm`, ~245 KB release `.wasm`)
 
 `repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python PNG carrier frames byte for byte, and Python unpacks Rust-packed PNG carriers.
@@ -200,6 +212,18 @@ make web
 # → open http://127.0.0.1:8080
 ```
 
+### Live HLS Edge Proxy
+
+Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero-dependency Rust (`proxy-rust`) built on the constant-memory streaming `TsFixer`:
+
+- Maintains a per-channel `TsFixer` across `.ts` segments so discontinuities inside a segment or across segment boundaries are healed transparently at wire speed
+- Optional `--strip-discontinuity` removes `#EXT-X-DISCONTINUITY` tags from proxied `.m3u8` playlists
+- Exposes `/healthz` (JSON channel telemetry), `/metrics` (Prometheus exposition format), `POST /reset`, and per-segment `X-Streamstitch-*` response headers
+
+```sh
+./target/debug/proxy-rust --origin http://127.0.0.1:9000 --listen 127.0.0.1:8090 --strip-discontinuity
+```
+
 ### Rust CLIs
 
 After `cargo build --workspace`:
@@ -298,6 +322,7 @@ inspect/            timeline, MP4 diagnostics, StreamLens audit (python/, rust/)
 repair/             timestamp repair and remux        (python/, rust/)
 encode/             PNG carrier packing               (python/, rust/)
 chaos/              StreamChaos fault injector        (python/, rust/)
+proxy/              Self-healing live HLS edge proxy  (python/, rust/)
 web/                StreamDoctor Web Studio           (HTML/CSS/JS + raw WASM bridge)
 packages/
   stream-utils/     @streamstitch/stream-utils (Node 22.6+, no runtime deps)
@@ -360,6 +385,9 @@ Each item is ticked only once it runs and its tests pass.
 **Web Studio (Phase 4)**
 - [x] StreamDoctor browser oscilloscope, side-by-side WASM MP4 repair deck, chaos lab, forensic audit view, and PNG carrier verifier (`web/`, `make web`)
 - [x] End-to-end `stream_wasm.wasm` execution & parity test (`tests/test_wasm.py`)
+
+**Live Edge Proxy (Phase 5)**
+- [x] Self-healing live HLS HTTP edge proxy (`proxy/python/hls_proxy.py`, `proxy-rust`) with per-channel streaming `TsFixer`, `/healthz` JSON, and `/metrics` Prometheus telemetry (`tests/test_proxy.py`)
 
 ## Contributing
 

@@ -1,0 +1,9 @@
+[package]
+name = "proxy-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Self-healing live HLS HTTP edge proxy powered by stream-core TsFixer"
+
+[dependencies]
+stream-core = { path = "../../crates/stream-core" }
