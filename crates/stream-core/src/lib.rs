@@ -9,6 +9,7 @@ pub mod deflate;
 pub mod pcr;
 pub mod pes;
 pub mod png;
+pub mod remux;
 pub mod ts;
 pub mod tsfix;
 
@@ -17,6 +18,7 @@ pub use audit::{
     FindingKind, PidAudit, PidRole,
 };
 pub use chaos::{inject_faults, ChaosFault};
+pub use remux::{remux_ts_to_mp4, repair_and_remux_mp4, RemuxError};
 
 pub use deflate::{
     gzip_compress, gzip_decompress, gzip_decompress_with_limit, zlib_compress, zlib_decompress,

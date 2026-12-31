@@ -57,9 +57,9 @@ Package `@streamstitch/stream-utils` (Node 22.6+, no runtime dependencies) expor
 
 ### Rust
 
-- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, and PNG carrier codec
-- CLIs (built with `cargo build --workspace`): `inspect-rust` (supports `--audit` + `--strict`), `repair-rust`, `encode-rust`, `chaos-rust`
-- `crates/stream-wasm` — thin `wasm-bindgen` wrapper; compiles natively, wasm32 build not yet verified
+- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, PNG carrier codec, and zero-FFmpeg H.264/AAC → fast-start MP4 remuxer (`remux_ts_to_mp4`, `repair_and_remux_mp4`)
+- CLIs (built with `cargo build --workspace`): `inspect-rust` (supports `--audit` + `--strict`), `repair-rust` (supports `--mp4` and `--remux-only` with zero FFmpeg), `encode-rust`, `chaos-rust`
+- `crates/stream-wasm` — thin `wasm-bindgen` wrapper verified on `wasm32-unknown-unknown` (`make wasm`, ~245 KB release `.wasm`)
 
 `repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python PNG carrier frames byte for byte, and Python unpacks Rust-packed PNG carriers.
 
@@ -271,8 +271,8 @@ chaos/              StreamChaos fault injector        (python/, rust/)
 packages/
   stream-utils/     @streamstitch/stream-utils (Node 22.6+, no runtime deps)
 crates/
-  stream-core/      pure Rust core (TS/PES/PCR, tsfix, PNG carrier)
-  stream-wasm/      WebAssembly wrapper (native build OK; wasm32 not yet verified)
+  stream-core/      pure Rust core (TS/PES/PCR, tsfix, chaos, audit, PNG carrier, MP4 remuxer)
+  stream-wasm/      WebAssembly bindings (verified on wasm32-unknown-unknown)
 tests/              round-trip and cross-language tests
 fixtures/           synthetic stream generator (fixtures/out/ is never committed)
 notes/              debugging log and format notes
@@ -284,8 +284,7 @@ notes/              debugging log and format notes
 - `tsfix` keeps one shared offset across all PIDs. A jump detected on one PID shifts every PID by the same amount.
 - On a cold start (no samples yet on any PID), only a large backward step counts as a jump. The first forward step sets the typical step.
 - The PNG carrier has no encryption or authentication. PNG chunk CRCs and the gzip CRC-32 catch accidental corruption, but nothing protects against deliberate tampering.
-- `crates/stream-wasm` compiles natively, but the wasm32 build has not been verified.
-- `fix_video.py` and `pack_png_ts.py pack` / `unpack` call `ffmpeg`, so it must be on `PATH`.
+- `fix_video.py` and `pack_png_ts.py pack` / `unpack` call `ffmpeg`, so it must be on `PATH` (pure-Rust `repair-rust --mp4` requires no FFmpeg for H.264 + AAC streams).
 - Audio carried on stream id `0xBD` (AC-3/E-AC-3) requires a single-packet PAT/PMT declaring it (ATSC `0x81`/`0x87` or DVB `0x06` with AC-3/E-AC-3 descriptors); a raw `0xBD` stream without PAT/PMT is treated as non-media.
 
 ## Roadmap
@@ -308,9 +307,9 @@ Each item is ticked only once it runs and its tests pass.
 - [x] `tests/make_cross_fixtures.py`: shared fixtures so TypeScript output matches Python byte for byte
 
 **Rust**
-- [x] `crates/stream-core`: core parsing and repair
-- [ ] `crates/stream-wasm`: WebAssembly bindings (compiles natively; wasm32 build not yet verified)
-- [x] `inspect/rust`, `repair/rust`, `encode/rust`: CLI ports
+- [x] `crates/stream-core`: core parsing, repair, chaos, audit, and pure-Rust H.264/AAC → MP4 remuxer
+- [x] `crates/stream-wasm`: WebAssembly bindings (verified on `wasm32-unknown-unknown`)
+- [x] `inspect/rust`, `repair/rust`, `encode/rust`, `chaos/rust`: CLI ports
 
 **Tooling**
 - [x] `Makefile`: `make test` runs every suite
