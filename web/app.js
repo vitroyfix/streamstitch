@@ -134,6 +134,7 @@ function setBadge(el, audit) {
     if (audit.jump_count > 0) parts.push(plural(audit.jump_count, "jump"));
     if (audit.pcr_jump_count > 0) parts.push(plural(audit.pcr_jump_count, "PCR jump"));
     if (audit.continuity_error_count > 0) parts.push(plural(audit.continuity_error_count, "CC gap"));
+    if (audit.av_desync_count > 0) parts.push("A/V out of sync");
     el.textContent = parts.length ? parts.join(" · ") : "ANOMALIES";
   }
 }

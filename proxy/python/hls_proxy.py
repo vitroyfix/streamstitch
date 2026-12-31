@@ -34,6 +34,8 @@ MAX_SEEN_PATHS = 4096
 MAX_SEQ_SNAPSHOTS = 4096
 MAX_ROUTE_ENTRIES = 8192
 MAX_GAP_PREFETCH = 16
+TS_PACKET_SIZE = 188
+SYNC_PROBE_PACKETS = 5
 
 
 def _load_tsfix():
@@ -103,7 +105,29 @@ def _fetch_upstream(origin: str, path: str) -> tuple[int, str, bytes]:
         return resp.status, ctype, raw
 
 
+def looks_like_ts(raw: bytes) -> bool:
+    """False for encrypted (or otherwise non-TS) bodies, which must not be edited."""
+    head = raw[: TS_PACKET_SIZE * SYNC_PROBE_PACKETS : TS_PACKET_SIZE]
+    return all(b == 0x47 for b in head)
+
+
+def has_encrypted_segments(playlist: str) -> bool:
+    return any(
+        line.strip().startswith("#EXT-X-KEY:") and "METHOD=NONE" not in line
+        for line in playlist.splitlines()
+    )
+
+
 def _heal_with_fixer(fixer: Any, raw_hash: bytes, raw: bytes) -> dict[str, Any]:
+    if not looks_like_ts(raw):
+        return {
+            "raw_hash": raw_hash,
+            "body": raw,
+            "jumps_healed": 0,
+            "total_jumps": fixer.stats.jumps,
+            "final_offset": fixer.stats.final_offset,
+            "continuity_errors": 0,
+        }
     jumps_before = fixer.stats.jumps
     cc_before = fixer.stats.continuity_errors
     out = bytearray()
@@ -368,9 +392,11 @@ class ProxyState:
             uris = ch.record_playlist(pl_dir, text)
         self._register_routes(clean_path, uris)
 
+        # Encrypted segments pass through unrepaired, so players still need the tags.
+        strip = self.strip_discontinuity and not has_encrypted_segments(text)
         lines = []
         for line in text.splitlines():
-            if self.strip_discontinuity and line.strip() == "#EXT-X-DISCONTINUITY":
+            if strip and line.strip() == "#EXT-X-DISCONTINUITY":
                 continue
             lines.append(line)
         with self._lock:

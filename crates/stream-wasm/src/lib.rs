@@ -83,7 +83,7 @@ pub fn ts_audit_json(data: &[u8]) -> String {
     };
     let _ = write!(
         s,
-        "{{\"verdict\":\"{}\",\"packets\":{},\"clock_hz\":{},\"jump_count\":{},\"pcr_jump_count\":{},\"continuity_error_count\":{},\"estimated_dropped_packets\":{},\"initial_av_skew_ms\":{},\"final_av_skew_ms\":{},\"max_av_skew_ms\":{},\"av_skew_drift_ms\":{},\"max_pcr_drift_ms\":{},\"pids\":[",
+        "{{\"verdict\":\"{}\",\"packets\":{},\"clock_hz\":{},\"jump_count\":{},\"pcr_jump_count\":{},\"continuity_error_count\":{},\"estimated_dropped_packets\":{},\"av_desync_count\":{},\"initial_av_skew_ms\":{},\"final_av_skew_ms\":{},\"max_av_skew_ms\":{},\"av_skew_drift_ms\":{},\"max_pcr_drift_ms\":{},\"pids\":[",
         r.verdict.as_str(),
         r.packets,
         r.clock_hz,
@@ -91,6 +91,7 @@ pub fn ts_audit_json(data: &[u8]) -> String {
         r.pcr_jump_count,
         r.continuity_error_count,
         r.estimated_dropped_packets,
+        r.av_desync_count,
         opt_f64(r.initial_av_skew_ms),
         opt_f64(r.final_av_skew_ms),
         opt_f64(r.max_av_skew_ms),

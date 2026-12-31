@@ -22,6 +22,8 @@ use std::time::Duration;
 
 use stream_core::{sha256, TsFixer};
 
+const TS_PACKET_SIZE: usize = 188;
+const SYNC_PROBE_PACKETS: usize = 5;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UPSTREAM_BYTES: usize = 64 * 1024 * 1024;
@@ -550,7 +552,32 @@ fn send_http(
     let _ = stream.flush();
 }
 
+/// False for encrypted (or otherwise non-TS) bodies, which must not be edited.
+fn looks_like_ts(body: &[u8]) -> bool {
+    body.iter()
+        .step_by(TS_PACKET_SIZE)
+        .take(SYNC_PROBE_PACKETS)
+        .all(|&b| b == 0x47)
+}
+
+fn has_encrypted_segments(playlist: &str) -> bool {
+    playlist
+        .lines()
+        .any(|l| l.trim().starts_with("#EXT-X-KEY:") && !l.contains("METHOD=NONE"))
+}
+
 fn heal_with_fixer(fixer: &mut TsFixer, raw_hash: [u8; 32], body: &[u8]) -> CachedSegment {
+    if !looks_like_ts(body) {
+        let stats = fixer.stats();
+        return CachedSegment {
+            raw_hash,
+            body: body.to_vec(),
+            jumps_healed: 0,
+            total_jumps: stats.jumps,
+            final_offset: stats.final_offset,
+            cc_delta: 0,
+        };
+    }
     let jumps_before = fixer.stats().jumps;
     let cc_before = fixer.stats().continuity_errors;
     let mut out = Vec::with_capacity(body.len());
@@ -816,7 +843,9 @@ fn handle_client(mut stream: TcpStream, shared: Arc<SharedState>) {
                 let uris = ch.lock().unwrap().record_playlist(&pl_dir, &text);
                 shared.register_routes(clean, &uris);
 
-                let rewritten = if shared.origin.strip_discontinuity {
+                // Encrypted segments pass through unrepaired, so players still need the tags.
+                let strip = shared.origin.strip_discontinuity && !has_encrypted_segments(&text);
+                let rewritten = if strip {
                     let mut s: String = text
                         .lines()
                         .filter(|l| l.trim() != "#EXT-X-DISCONTINUITY")

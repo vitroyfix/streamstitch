@@ -120,3 +120,11 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 ### PixelVault v3 (`TIKTIKV3`) / Stego (`STEG0002`) crypto, RS header redundancy & PBKDF2 midstate
 
 **Fixes:** Replaced deterministic prefix-hash salt with random 96-bit salt (OS `/dev/urandom` in CLI, `crypto.getRandomValues` in WASM) plus full-payload fallback (never hashing the passphrase), upgraded KDF to PBKDF2-HMAC-SHA256 (600,000 iterations native default / 100,000 WASM) using precomputed inner/outer SHA-256 midstates for zero-allocation iteration, rejected plaintext downgrade when a passphrase is provided, triple-replicated the 96-byte RS header (start/middle/end) with O(width) geometry-validated fallback, and fixed 32-bit `wasm32` `usize` overflow in `extract_lsb_bytes`.
+
+### `tsfix` damaged healthy streams with long audio blocks
+
+**Symptom:** Public HLS test streams broke. On one healthy stream audio ended 17 s before video after repair, and the audit still said `clean`. On a real ad break, 20 reported jumps became 66.
+
+**Cause:** Some encoders put about 0.7 s of audio in each PES. A PID with no history was judged by the video's 40 ms step, so its first audio step looked like a splice. A step judged as a jump is never learned, so every later block was "repaired" as well. Ads also arrive on new PIDs, which were never checked against anything. The audit only looked at steps, so sliding audio was invisible to it.
+
+**Fix:** A `Timeline` class, shared by the repairer and the auditor, accepts a long forward step when the other tracks advanced equally, and places new and returning PIDs against the output clock. The audit reports `av_desync`. The proxies now pass encrypted segments through untouched (ciphertext packets that happened to start with `0x47` could have been edited) and keep `#EXT-X-DISCONTINUITY` when a playlist has a key. Regression tests in `tests/test_real_world_cadence.py` rebuild these patterns from synthetic packets.

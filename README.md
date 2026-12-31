@@ -264,6 +264,10 @@ Only PES with a video (`0xE0`–`0xEF`), MPEG audio (`0xC0`–`0xDF`), or PMT-de
 
 A fixed absolute 45000-tick threshold is wrong for real HLS audio: streams such as Apple’s public bipbop test carry about 0.5 s of AAC per PES, so normal audio steps sit near 45000 ticks and would be misread as jumps. That would shift audio against video even on undamaged segments; comparing against each PID’s own typical (plus 45000) keeps those cadences intact while still catching true splices.
 
+Some encoders go further and send audio in blocks of about 0.7 s, so a long step alone does not prove damage. A forward step past the threshold is still accepted when the **other tracks moved by the same amount** (within 0.25 s, or up to 0.5 s ahead of them before the PID has history). Ad breaks get the same treatment: a **new PID** that starts more than 15 s away from the output clock is moved to follow it, and a PID that was **away for more than 5 s** keeps its own clock if it returns within 1 s of where the output has got to. PIDs that return together share one offset. New-PID checks are skipped when a PAT lists several programs, because their clocks are unrelated.
+
+The auditors use the same rule. They also report `av_desync` when audio and video end more than 3 s further apart than they started.
+
 ### Worked example
 
 At 25 fps the normal video step is 3600 ticks (median of the last 8 normal steps). Suppose the last good PTS on the video PID is `135290`, and the next PES jumps to `187200`:

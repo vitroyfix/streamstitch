@@ -12,9 +12,8 @@ import argparse
 import importlib.util
 import json
 import sys
-from collections import deque
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional, Sequence, Set
+from typing import Any, Dict, Optional, Sequence, Set
 
 TS_PACKET_SIZE = 188
 TS_SYNC = 0x47
@@ -22,7 +21,8 @@ TS_NULL_PID = 0x1FFF
 PTS_MOD = 1 << 33
 CLOCK_HZ = 90_000
 JUMP_THRESHOLD = 45_000
-_RECENT_STEPS = 8
+# Audio and video ending this much further apart than they started = lost sync.
+AV_DESYNC_TICKS = 3 * CLOCK_HZ
 
 _NO_PTS_DTS_STREAM_IDS = frozenset(
     {0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xF2, 0xF8, 0xFF}
@@ -30,16 +30,28 @@ _NO_PTS_DTS_STREAM_IDS = frozenset(
 _AC3_REG_IDS = (b"AC-3", b"EAC3")
 
 
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# The auditor judges steps with the repairer's own rule.
+_tsfix = _load_module(
+    "streamstitch_tsfix_audit",
+    Path(__file__).resolve().parents[2] / "repair" / "python" / "tsfix.py",
+)
+
+
 def _signed_delta(prev: int, curr: int) -> int:
     raw = (curr - prev) % PTS_MOD
     if raw > (PTS_MOD >> 1):
         return raw - PTS_MOD
     return raw
-
-
-def _median(values: list[int]) -> int:
-    ordered = sorted(values)
-    return ordered[len(ordered) // 2]
 
 
 def _read_pts(pkt: bytes, off: int) -> int:
@@ -76,24 +88,27 @@ def _pcr_base_from_packet(pkt: bytes) -> Optional[int]:
     )
 
 
-def _parse_pat(pkt: bytes, payload_off: int, pmt_pids: Set[int]) -> None:
+def _parse_pat(pkt: bytes, payload_off: int, pmt_pids: Set[int]) -> int:
     if payload_off >= TS_PACKET_SIZE:
-        return
+        return 0
     sec = payload_off + 1 + pkt[payload_off]
     if sec + 3 > TS_PACKET_SIZE or pkt[sec] != 0x00 or (pkt[sec + 1] & 0x80) == 0:
-        return
+        return 0
     sec_len = ((pkt[sec + 1] & 0x0F) << 8) | pkt[sec + 2]
     sec_end = sec + 3 + sec_len
     if sec_len < 9 or sec_end > TS_PACKET_SIZE:
-        return
+        return 0
     body_end = sec_end - 4
     pos = sec + 8
+    programs = 0
     while pos + 4 <= body_end:
         prog = (pkt[pos] << 8) | pkt[pos + 1]
         prog_pid = ((pkt[pos + 2] & 0x1F) << 8) | pkt[pos + 3]
         if prog != 0:
             pmt_pids.add(prog_pid)
+            programs += 1
         pos += 4
+    return programs
 
 
 def _descriptors_indicate_ac3(pkt: bytes, start: int, end: int) -> bool:
@@ -174,13 +189,24 @@ def _classify_stream_id(stream_id: int, pid: int, ac3_pids: Set[int]) -> str:
     return "subtitle_or_private"
 
 
+def _pcr_step_explained(rule: Any, clock_then: Optional[int], delta: int) -> bool:
+    """True if a long PCR step matches what the tracks played meanwhile."""
+    if clock_then is None:
+        return False
+    advance = _signed_delta(clock_then, rule.clock(clock_then))
+    return abs(delta - advance) <= JUMP_THRESHOLD // 2
+
+
 def audit_mpegts(data: bytes) -> dict[str, Any]:
     """Run a full forensic container audit on an MPEG-TS byte string."""
     n_packets = len(data) // TS_PACKET_SIZE
     pid_info: Dict[int, dict[str, Any]] = {}
-    recent_steps: Dict[int, Deque[int]] = {}
-    prev_ts: Dict[int, int] = {}
+    timeline_rule = _tsfix.Timeline()
+    # Per PID, the total of the jumps already reported, so one splice is
+    # reported once per track and later steps are judged on a healed timeline.
+    healed: Dict[int, int] = {}
     prev_pcr: Dict[int, int] = {}
+    clock_at_pcr: Dict[int, Optional[int]] = {}
     prev_cc: Dict[int, int] = {}
     pmt_pids: Set[int] = set()
     ac3_pids: Set[int] = set()
@@ -193,6 +219,9 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
     primary_audio_pid: Optional[int] = None
     last_video_ts: Optional[int] = None
     last_audio_ts: Optional[int] = None
+    first_video_ts: Optional[int] = None
+    first_audio_ts: Optional[int] = None
+    last_audio_index = 0
     initial_av_skew_ms: Optional[float] = None
     final_av_skew_ms: Optional[float] = None
     max_av_skew_ms: Optional[float] = None
@@ -260,7 +289,11 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
             prev = prev_pcr.get(pid)
             if prev is not None:
                 delta = _signed_delta(prev, pcr_base)
-                if not discontinuity and abs(delta) > JUMP_THRESHOLD:
+                if (
+                    not discontinuity
+                    and abs(delta) > JUMP_THRESHOLD
+                    and not _pcr_step_explained(timeline_rule, clock_at_pcr[pid], delta)
+                ):
                     entry["pcr_jumps"] += 1
                     findings.append(
                         {
@@ -272,13 +305,15 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
                         }
                     )
             prev_pcr[pid] = pcr_base
+            clock_at_pcr[pid] = timeline_rule.clock(pcr_base)
             last_pcr_global = pcr_base
 
         if pusi:
             payload_off = _payload_offset(pkt)
             if payload_off is not None and payload_off < TS_PACKET_SIZE:
                 if pid == 0x0000:
-                    _parse_pat(pkt, payload_off, pmt_pids)
+                    if _parse_pat(pkt, payload_off, pmt_pids) > 1:
+                        timeline_rule.multi_program = True
                 elif pid in pmt_pids:
                     entry["role"] = "psi"
                     _parse_pmt(pkt, payload_off, ac3_pids)
@@ -296,61 +331,51 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
                                 max_pcr_drift_ticks = drift
 
                         if role in ("video", "audio", "audio_ac3"):
-                            if pid in prev_ts:
-                                step_signed = _signed_delta(prev_ts[pid], timeline)
-                                samples = recent_steps.get(pid)
-                                typ_opt: Optional[int] = None
-                                if samples:
-                                    typ_opt = _median(list(samples))
-                                else:
-                                    others = [
-                                        _median(list(v)) for v in recent_steps.values() if v
-                                    ]
-                                    if others:
-                                        typ_opt = _median(others)
-
-                                if typ_opt is not None:
-                                    jumped = (
-                                        step_signed > typ_opt + JUMP_THRESHOLD
-                                        or step_signed < -JUMP_THRESHOLD
-                                    )
-                                else:
-                                    jumped = step_signed < -JUMP_THRESHOLD
-
-                                if jumped:
-                                    entry["jumps"] += 1
-                                    excess = step_signed - (typ_opt or 0)
-                                    findings.append(
-                                        {
-                                            "kind": (
-                                                "forward_jump"
-                                                if step_signed > 0
-                                                else "backward_jump"
-                                            ),
-                                            "packet_index": idx,
-                                            "pid": pid,
-                                            "delta_ticks": step_signed,
-                                            "missing_sec": round(excess / CLOCK_HZ, 6),
-                                        }
-                                    )
-                                elif step_signed > 0:
-                                    bucket = recent_steps.get(pid)
-                                    if bucket is None:
-                                        bucket = deque(maxlen=_RECENT_STEPS)
-                                        recent_steps[pid] = bucket
-                                    bucket.append(step_signed)
-                            prev_ts[pid] = timeline
+                            ts = (timeline - healed.get(pid, 0)) % PTS_MOD
+                            returning = timeline_rule.is_returning(pid, ts)
+                            target = timeline_rule.jump_target(pid, ts)
+                            if target is not None:
+                                entry["jumps"] += 1
+                                base = timeline_rule.last.get(pid)
+                                if base is None:
+                                    base = timeline_rule.clock(ts, pid)
+                                delta = _signed_delta(base, ts)
+                                excess = _signed_delta(target, ts)
+                                findings.append(
+                                    {
+                                        "kind": (
+                                            "forward_jump" if delta > 0 else "backward_jump"
+                                        ),
+                                        "packet_index": idx,
+                                        "pid": pid,
+                                        "delta_ticks": delta,
+                                        "missing_sec": round(excess / CLOCK_HZ, 6),
+                                    }
+                                )
+                                healed[pid] = (timeline - target) % PTS_MOD
+                                ts = target
+                            timeline_rule.accept(
+                                pid,
+                                ts,
+                                learn=not (target is not None or returning),
+                                returning=returning,
+                            )
 
                             if role == "video":
                                 if primary_video_pid is None:
                                     primary_video_pid = pid
                                 if pid == primary_video_pid:
                                     last_video_ts = timeline
+                                    if first_video_ts is None:
+                                        first_video_ts = timeline
                             elif role in ("audio", "audio_ac3"):
                                 if primary_audio_pid is None:
                                     primary_audio_pid = pid
                                 if pid == primary_audio_pid:
                                     last_audio_ts = timeline
+                                    last_audio_index = idx
+                                    if first_audio_ts is None:
+                                        first_audio_ts = timeline
 
                             if last_video_ts is not None and last_audio_ts is not None:
                                 skew_ms = _signed_delta(last_video_ts, last_audio_ts) / 90.0
@@ -361,6 +386,28 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
                                 if max_av_skew_ms is None or abs_ms > max_av_skew_ms:
                                     max_av_skew_ms = abs_ms
 
+    av_desync_count = 0
+    if (
+        first_video_ts is not None
+        and last_video_ts is not None
+        and first_audio_ts is not None
+        and last_audio_ts is not None
+    ):
+        slip = _signed_delta(last_video_ts, last_audio_ts) - _signed_delta(
+            first_video_ts, first_audio_ts
+        )
+        if abs(slip) > AV_DESYNC_TICKS:
+            av_desync_count = 1
+            findings.append(
+                {
+                    "kind": "av_desync",
+                    "packet_index": last_audio_index,
+                    "pid": primary_audio_pid,
+                    "delta_ticks": slip,
+                    "missing_sec": round(slip / CLOCK_HZ, 6),
+                }
+            )
+
     pids_out = []
     jump_count = 0
     pcr_jump_count = 0
@@ -368,9 +415,8 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
     estimated_dropped_packets = 0
     for pid in sorted(pid_info):
         info = pid_info[pid]
-        samples = recent_steps.get(pid)
-        if samples:
-            info["typical_step_ticks"] = _median(list(samples))
+        if timeline_rule.recent.get(pid):
+            info["typical_step_ticks"] = timeline_rule.typical(pid)
         jump_count += info["jumps"]
         pcr_jump_count += info["pcr_jumps"]
         continuity_error_count += info["continuity_errors"]
@@ -388,7 +434,12 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
 
     if valid_sync_packets == 0 or bad_sync_packets > 0:
         verdict = "invalid_stream"
-    elif jump_count == 0 and pcr_jump_count == 0 and continuity_error_count == 0:
+    elif (
+        jump_count == 0
+        and pcr_jump_count == 0
+        and continuity_error_count == 0
+        and av_desync_count == 0
+    ):
         verdict = "clean"
     else:
         verdict = "anomalies_detected"
@@ -402,6 +453,7 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
         "pcr_jump_count": pcr_jump_count,
         "continuity_error_count": continuity_error_count,
         "estimated_dropped_packets": estimated_dropped_packets,
+        "av_desync_count": av_desync_count,
         "initial_av_skew_ms": initial_av_skew_ms,
         "final_av_skew_ms": final_av_skew_ms,
         "max_av_skew_ms": max_av_skew_ms,
@@ -413,14 +465,9 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
 
 
 def _load_diag_out():
-    path = Path(__file__).resolve().parent / "diag_out.py"
-    spec = importlib.util.spec_from_file_location("streamstitch_diag_out", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["streamstitch_diag_out"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    return _load_module(
+        "streamstitch_diag_out", Path(__file__).resolve().parent / "diag_out.py"
+    )
 
 
 def audit_mp4(data: bytes) -> dict[str, Any]:
@@ -476,6 +523,14 @@ def evaluate_policy(report: dict[str, Any], policy: dict[str, Any]) -> list[str]
             violations.append(
                 f"continuity_error_count {report['continuity_error_count']} "
                 f"> max_continuity_errors {policy['max_continuity_errors']}"
+            )
+        if (
+            policy.get("max_av_desyncs") is not None
+            and report["av_desync_count"] > policy["max_av_desyncs"]
+        ):
+            violations.append(
+                f"av_desync_count {report['av_desync_count']} "
+                f"> max_av_desyncs {policy['max_av_desyncs']}"
             )
         if (
             policy.get("max_av_skew_ms") is not None
@@ -582,7 +637,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="Fail (exit 1) if any jump, PCR jump, continuity gap, or stts outlier exists",
+        help="Fail (exit 1) if any jump, PCR jump, continuity gap, A/V desync, or stts outlier exists",
     )
     parser.add_argument("--max-jumps", type=int, default=None)
     parser.add_argument("--max-pcr-jumps", type=int, default=None)
@@ -605,6 +660,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "max_jumps": args.max_jumps,
         "max_pcr_jumps": args.max_pcr_jumps,
         "max_continuity_errors": args.max_continuity_errors,
+        "max_av_desyncs": None,
         "max_av_skew_ms": args.max_av_skew_ms,
         "max_av_skew_drift_ms": args.max_av_skew_drift_ms,
         "max_pcr_drift_ms": args.max_pcr_drift_ms,
@@ -615,6 +671,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "max_jumps",
             "max_pcr_jumps",
             "max_continuity_errors",
+            "max_av_desyncs",
             "max_stts_outliers",
         ):
             if policy[key] is None:

@@ -14,6 +14,16 @@ PTS_MOD = 1 << 33
 JUMP_THRESHOLD = 45000  # 0.5 s at 90 kHz
 # Recent positive steps kept per PID; typical = median of this window.
 _RECENT_STEPS = 8
+# A track is away once the other tracks have played this much without it (e.g.
+# the programme's PIDs during an ad break). Tracks that left together return
+# together: for this long after the first one, the rest follow its offset.
+_AWAY_TICKS = 5 * 90000
+# The first track back keeps its own clock if it lands this close: the inserted
+# clip's audio and video rarely end on the same instant.
+_RETURN_TOLERANCE = 90000
+# A brand-new track may start this far from the output clock before it counts
+# as a splice: segments muxed video-first start audio a whole segment behind.
+_NEW_TRACK_TOLERANCE = 15 * 90000
 
 # Stream IDs whose PES header has no PTS/DTS fields (ISO 13818-1).
 _NO_PTS_DTS_STREAM_IDS = frozenset(
@@ -126,27 +136,31 @@ def _descriptors_indicate_ac3(buf: bytearray, start: int, end: int) -> bool:
 
 def _parse_pat_section(
     buf: bytearray, payload: int, limit: int, pmt_pids: Set[int]
-) -> None:
+) -> int:
+    """Collect PMT PIDs; return how many programs this PAT section lists."""
     if payload >= limit:
-        return
+        return 0
     pointer = buf[payload]
     sec = payload + 1 + pointer
     if sec + 3 > limit:
-        return
+        return 0
     if buf[sec] != 0x00 or (buf[sec + 1] & 0x80) == 0:
-        return
+        return 0
     sec_len = ((buf[sec + 1] & 0x0F) << 8) | buf[sec + 2]
     sec_end = sec + 3 + sec_len
     if sec_len < 9 or sec_end > limit:
-        return
+        return 0
     body_end = sec_end - 4
     pos = sec + 8
+    programs = 0
     while pos + 4 <= body_end:
         program_num = (buf[pos] << 8) | buf[pos + 1]
         prog_pid = ((buf[pos + 2] & 0x1F) << 8) | buf[pos + 3]
         if program_num != 0:
             pmt_pids.add(prog_pid)
+            programs += 1
         pos += 4
+    return programs
 
 
 def _parse_pmt_section(
@@ -222,17 +236,6 @@ def _median(values: list[int]) -> int:
     return ordered[len(ordered) // 2]
 
 
-def _typical_for(pid: int, recent_steps: Dict[int, Deque[int]]) -> int:
-    """Median of pid's recent normal steps; else median of other PIDs'; else 0."""
-    samples = recent_steps.get(pid)
-    if samples:
-        return _median(list(samples))
-    others = [_median(list(v)) for v in recent_steps.values() if v]
-    if not others:
-        return 0
-    return _median(others)
-
-
 def _signed_delta(prev: int, curr: int) -> int:
     """Signed step on the 33-bit timeline in (-2^32, 2^32]."""
     raw = (curr - prev) % PTS_MOD
@@ -241,25 +244,138 @@ def _signed_delta(prev: int, curr: int) -> int:
     return raw
 
 
-def _is_jump(
-    step_signed: int, pid: int, recent_steps: Dict[int, Deque[int]]
-) -> bool:
+class Timeline:
+    """Decides whether a track's next timestamp is believable.
+
+    Holds, per PID, the last output timestamp, the recent normal steps, and
+    where the other tracks' output clock stood when that PID was last seen.
+    Shared by the repairer and the auditor so both judge by one rule.
     """
-    Jump iff signed_step > typical + JUMP_THRESHOLD (forward splice) or
-    signed_step < -JUMP_THRESHOLD (large backward). typical is the median of
-    that PID's recent positive steps. Before this PID has samples, compare
-    against other PIDs' medians; on a cold start only a large backward step
-    is a jump (the first forward step establishes typical).
-    """
-    samples = recent_steps.get(pid)
-    if samples:
-        typ = _median(list(samples))
-        return step_signed > typ + JUMP_THRESHOLD or step_signed < -JUMP_THRESHOLD
-    others = [_median(list(v)) for v in recent_steps.values() if v]
-    if others:
-        typ = _median(others)
-        return step_signed > typ + JUMP_THRESHOLD or step_signed < -JUMP_THRESHOLD
-    return step_signed < -JUMP_THRESHOLD
+
+    def __init__(self) -> None:
+        self.recent: Dict[int, Deque[int]] = {}
+        self.last: Dict[int, int] = {}
+        self._clock_at: Dict[int, int] = {}
+        self._returned_at: Optional[int] = None
+        # Independent programs in one TS have unrelated clocks.
+        self.multi_program = False
+
+    def reset(self) -> None:
+        self.recent.clear()
+        self.last.clear()
+        self._clock_at.clear()
+        self._returned_at = None
+
+    def typical(self, pid: int) -> Optional[int]:
+        """Median of pid's recent steps; else median of other PIDs'; else None."""
+        samples = self.recent.get(pid)
+        if samples:
+            return _median(list(samples))
+        others = [_median(list(v)) for v in self.recent.values() if v]
+        return _median(others) if others else None
+
+    def clock(self, near: int, skip_pid: int = -1) -> Optional[int]:
+        """Furthest output timestamp of any track except skip_pid."""
+        ahead = [
+            _signed_delta(near, ts) for pid, ts in self.last.items() if pid != skip_pid
+        ]
+        return (near + max(ahead)) % PTS_MOD if ahead else None
+
+    def _advance(self, pid: int) -> int:
+        """How far the other tracks have played since pid was last seen."""
+        prev = self.last.get(pid)
+        if prev is None:
+            return 0
+        clock = self.clock(prev, pid)
+        if clock is None:
+            return 0
+        return max(0, _signed_delta(self._clock_at[pid], clock))
+
+    def _normal_step(self, pid: int, ts: int) -> bool:
+        typ = self.typical(pid)
+        step = _signed_delta(self.last[pid], ts)
+        return step >= -JUMP_THRESHOLD and (
+            typ is None or step <= typ + JUMP_THRESHOLD
+        )
+
+    def is_returning(self, pid: int, ts: int) -> bool:
+        """True if pid skipped ahead or back after the others played without it."""
+        return (
+            pid in self.last
+            and self._advance(pid) > _AWAY_TICKS
+            and not self._normal_step(pid, ts)
+        )
+
+    def companion_returned(self, near: int) -> bool:
+        """True if another away track came back only just now."""
+        if self._returned_at is None:
+            return False
+        clock = self.clock(near)
+        return (
+            clock is not None
+            and abs(_signed_delta(self._returned_at, clock)) <= _AWAY_TICKS
+        )
+
+    def _resume_point(self, near: int, skip_pid: int) -> int:
+        """Where a track cut in at a splice belongs: right after the clock."""
+        clock = self.clock(near, skip_pid)
+        steps = [_median(list(v)) for v in self.recent.values() if v]
+        return ((near if clock is None else clock) + min(steps, default=0)) % PTS_MOD
+
+    def jump_target(self, pid: int, ts: int) -> Optional[int]:
+        """None if ts is believable for pid, else the timestamp it should have.
+
+        A step is normal when it is within JUMP_THRESHOLD of the typical step.
+        A longer forward step is still not a jump when the other tracks moved
+        by the same amount: the track sends large blocks (0.7 s audio PES are
+        common), changed its block size, or was away.
+        """
+        prev = self.last.get(pid)
+        if prev is None:
+            clock = None if self.multi_program else self.clock(ts, pid)
+            if clock is None or abs(_signed_delta(clock, ts)) <= _NEW_TRACK_TOLERANCE:
+                return None
+            return self._resume_point(ts, pid)
+        if self._normal_step(pid, ts):
+            return None
+
+        step = _signed_delta(prev, ts)
+        advance = self._advance(pid)
+        if advance > _AWAY_TICKS:
+            tolerance = (
+                _AWAY_TICKS if self.companion_returned(prev) else _RETURN_TOLERANCE
+            )
+            clock = self.clock(prev, pid)
+            assert clock is not None  # advance > 0 means others exist
+            if abs(_signed_delta(clock, ts)) <= tolerance:
+                return None
+            return self._resume_point(prev, pid)
+        if self.recent.get(pid):
+            # Tighter: a real splice only just over the threshold must not hide
+            # behind the other track's ordinary progress.
+            believable = step > 0 and abs(step - advance) <= JUMP_THRESHOLD // 2
+        else:
+            believable = 0 < step <= advance + JUMP_THRESHOLD
+        if believable:
+            return None
+        return (prev + (self.typical(pid) or 0)) % PTS_MOD
+
+    def accept(self, pid: int, ts: int, learn: bool, returning: bool) -> None:
+        """Record pid's output timestamp; learn=True also samples its step."""
+        prev = self.last.get(pid)
+        if returning and not self.companion_returned(ts):
+            self._returned_at = ts
+        if learn and prev is not None:
+            step = _signed_delta(prev, ts)
+            if step > 0:
+                bucket = self.recent.get(pid)
+                if bucket is None:
+                    bucket = deque(maxlen=_RECENT_STEPS)
+                    self.recent[pid] = bucket
+                bucket.append(step)
+        clock = self.clock(ts, pid)
+        self._clock_at[pid] = ts if clock is None else clock
+        self.last[pid] = ts
 
 
 def _read_pcr_base(buf: bytearray, off: int) -> int:
@@ -372,8 +488,7 @@ class TsFixer:
         self._offset = 0
         self._applied: Dict[int, int] = {}
         self._video_pid: Optional[int] = None
-        self._recent_steps: Dict[int, Deque[int]] = {}
-        self._prev_out: Dict[int, int] = {}
+        self._timeline = Timeline()
         self._pmt_pids: Set[int] = set()
         self._audio_private_pids: Set[int] = set()
         self._prev_cc: Dict[int, int] = {}
@@ -382,10 +497,50 @@ class TsFixer:
 
     def reset_cadence_keeping_offset(self) -> None:
         """Carry current offset(s) and PAT/PMT metadata across an unfillable gap."""
-        self._prev_out.clear()
-        self._recent_steps.clear()
+        self._timeline.reset()
         self._prev_cc.clear()
         self._carry.clear()
+
+    def _repair_offset(self, pid: int, timeline: int, is_video: bool) -> int:
+        """Choose pid's offset for this PES, updating the shared one on a jump."""
+        tl = self._timeline
+        new_track = pid not in tl.last
+        own = self._applied.get(pid, self._offset)
+        ts = (timeline - own) % PTS_MOD
+        returning = tl.is_returning(pid, ts)
+        if returning and tl.companion_returned(ts):
+            candidates = [self._offset, own]
+        elif new_track:
+            candidates = [own] + [self._applied[p] for p in sorted(self._applied)]
+        else:
+            # Another track may have closed this same splice already.
+            candidates = [own, self._offset]
+        jumped = tl.jump_target(pid, ts) is not None
+        for candidate in candidates:
+            if tl.jump_target(pid, (timeline - candidate) % PTS_MOD) is None:
+                own = candidate
+                if returning:
+                    self._offset = own
+                break
+        else:
+            target = tl.jump_target(pid, ts)
+            assert target is not None
+            own = (timeline - target) % PTS_MOD
+            self._offset = own
+            self.stats.jumps += 1
+        if is_video and (
+            self._video_pid is None
+            or ((new_track or returning or jumped) and own != self._applied.get(self._video_pid))
+        ):
+            self._video_pid = pid
+        self._applied[pid] = own
+        tl.accept(
+            pid,
+            (timeline - own) % PTS_MOD,
+            learn=not (jumped or returning),
+            returning=returning,
+        )
+        return own
 
     def _track_continuity(self, buf: bytearray, base: int, pid: int) -> None:
         if pid == TS_NULL_PID:
@@ -424,7 +579,10 @@ class TsFixer:
             payload = _payload_offset(buf, base)
             if payload is not None and payload < packet_end:
                 if pid == 0x0000:
-                    _parse_pat_section(buf, payload, packet_end, self._pmt_pids)
+                    if _parse_pat_section(
+                        buf, payload, packet_end, self._pmt_pids
+                    ) > 1:
+                        self._timeline.multi_program = True
                 elif pid in self._pmt_pids:
                     _parse_pmt_section(
                         buf, payload, packet_end, self._audio_private_pids
@@ -445,40 +603,13 @@ class TsFixer:
                         if _detects_jumps(
                             stream_id, pid, self._audio_private_pids
                         ):
-                            if (
-                                self._video_pid is None
-                                and _VIDEO_STREAM_ID_MIN <= stream_id <= _VIDEO_STREAM_ID_MAX
-                            ):
-                                self._video_pid = pid
-                            own = self._applied.get(pid, self._offset)
-                            if pid in self._prev_out:
-                                prev = self._prev_out[pid]
-                                corrected = (timeline - own) % PTS_MOD
-                                step = (corrected - prev) % PTS_MOD
-                                step_signed = _signed_delta(prev, corrected)
-                                if _is_jump(step_signed, pid, self._recent_steps):
-                                    shared_step = _signed_delta(
-                                        prev, (timeline - self._offset) % PTS_MOD
-                                    )
-                                    if not _is_jump(
-                                        shared_step, pid, self._recent_steps
-                                    ):
-                                        own = self._offset
-                                    else:
-                                        typ = _typical_for(
-                                            pid, self._recent_steps
-                                        )
-                                        own = (own + step - typ) % PTS_MOD
-                                        self._offset = own
-                                        self.stats.jumps += 1
-                                elif step_signed > 0:
-                                    bucket = self._recent_steps.get(pid)
-                                    if bucket is None:
-                                        bucket = deque(maxlen=_RECENT_STEPS)
-                                        self._recent_steps[pid] = bucket
-                                    bucket.append(step_signed)
-                            self._applied[pid] = own
-                            self._prev_out[pid] = (timeline - own) % PTS_MOD
+                            own = self._repair_offset(
+                                pid,
+                                timeline,
+                                _VIDEO_STREAM_ID_MIN
+                                <= stream_id
+                                <= _VIDEO_STREAM_ID_MAX,
+                            )
 
                         if pts is not None and pts_off is not None:
                             pts_prefix = _pts_prefix(buf, pts_off)
@@ -547,7 +678,9 @@ def fix_timestamps(data: bytes) -> bytes:
     Maintains one shared offset across PIDs. Per PID, typical is the median of
     the last few positive normal steps. A step on PID X is a jump only if
     step > typical[X] + 45000 or step < -45000 (with fallback before samples
-    exist); then (unsigned_step - typical) is added to the shared offset.
+    exist) and, for a forward step, the other tracks did not advance equally;
+    then (step - typical) is added to the shared offset. A new track, or one
+    back after an absence, is checked against the output clock instead.
     Video (0xE0-0xEF), MPEG audio (0xC0-0xDF), and PMT-declared AC-3/E-AC-3
     audio (0xBD) PES drive jump detection. Subtracts the offset from every
     PTS, DTS, and PCR base, modulo 2^33. Rewrites bytes in place; packet

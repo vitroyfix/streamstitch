@@ -3,7 +3,9 @@
 //! Per PID, `typical` is the median of the last few positive normal steps.
 //! A step on PID X is a jump only if `signed_step > typical[X] + 45000` or
 //! `signed_step < -45000` (with cold-start / other-PID fallback). Then
-//! `(unsigned_step - typical)` is added to the shared offset. Only video
+//! `(step - typical)` is added to the shared offset. A longer forward step is
+//! not a jump when the other tracks advanced equally; a new track, or one back
+//! after an absence, is checked against the output clock. Only video
 //! (0xE0-0xEF) and audio (0xC0-0xDF) PES drive jump detection; every
 //! timestamped PES and every PCR still gets the offset. PES is rewritten
 //! before PCR in the same packet; PTS/DTS prefix nibbles are preserved.
@@ -20,6 +22,15 @@ use crate::ts::{
 pub const JUMP_THRESHOLD: u64 = 45_000;
 /// Recent positive steps kept per PID; typical = median of this window.
 pub const RECENT_STEPS: usize = 8;
+/// A track is away once the other tracks have played this much without it (e.g.
+/// the programme's PIDs during an ad break). Tracks that left together return
+/// together: for this long after the first one, the rest follow its offset.
+const AWAY_TICKS: i64 = 5 * 90_000;
+/// The first track back keeps its own clock if it lands this close.
+const RETURN_TOLERANCE: i64 = 90_000;
+/// A brand-new track may start this far from the output clock before it counts
+/// as a splice: segments muxed video-first start audio a whole segment behind.
+const NEW_TRACK_TOLERANCE: i64 = 15 * 90_000;
 /// MPEG-TS null packet PID (ignored for continuity tracking).
 pub const TS_NULL_PID: u16 = 0x1fff;
 /// Only these PES stream IDs (plus PMT-declared AC-3/E-AC-3 on 0xBD) drive jump
@@ -65,33 +76,37 @@ fn descriptors_indicate_ac3(buf: &[u8], start: usize, end: usize) -> bool {
     false
 }
 
-fn parse_pat_section(buf: &[u8], payload_off: usize, limit: usize, pmt_pids: &mut HashSet<u16>) {
+/// Collect PMT PIDs; return how many programs this PAT section lists.
+fn parse_pat_section(buf: &[u8], payload_off: usize, limit: usize, pmt_pids: &mut HashSet<u16>) -> usize {
     if payload_off >= limit {
-        return;
+        return 0;
     }
     let pointer = buf[payload_off] as usize;
     let sec = payload_off + 1 + pointer;
     if sec + 3 > limit {
-        return;
+        return 0;
     }
     if buf[sec] != 0x00 || (buf[sec + 1] & 0x80) == 0 {
-        return;
+        return 0;
     }
     let sec_len = (((buf[sec + 1] & 0x0f) as usize) << 8) | (buf[sec + 2] as usize);
     let sec_end = sec + 3 + sec_len;
     if sec_len < 9 || sec_end > limit {
-        return;
+        return 0;
     }
     let body_end = sec_end - 4;
     let mut pos = sec + 8;
+    let mut programs = 0;
     while pos + 4 <= body_end {
         let program_num = (u16::from(buf[pos]) << 8) | u16::from(buf[pos + 1]);
         let prog_pid = ((u16::from(buf[pos + 2] & 0x1f)) << 8) | u16::from(buf[pos + 3]);
         if program_num != 0 {
             pmt_pids.insert(prog_pid);
+            programs += 1;
         }
         pos += 4;
     }
+    programs
 }
 
 fn parse_pmt_section(
@@ -173,8 +188,6 @@ impl From<TsError> for TsFixError {
     }
 }
 
-type RecentSteps = HashMap<u16, VecDeque<i64>>;
-
 fn median(values: &[i64]) -> i64 {
     let mut ordered = values.to_vec();
     ordered.sort_unstable();
@@ -186,27 +199,8 @@ fn deque_median(samples: &VecDeque<i64>) -> i64 {
     median(&tmp)
 }
 
-/// Median of pid's recent normal steps; else median of other PIDs'; else 0.
-fn typical_for(pid: u16, recent_steps: &RecentSteps) -> i64 {
-    if let Some(samples) = recent_steps.get(&pid) {
-        if !samples.is_empty() {
-            return deque_median(samples);
-        }
-    }
-    let others: Vec<i64> = recent_steps
-        .values()
-        .filter(|v| !v.is_empty())
-        .map(deque_median)
-        .collect();
-    if others.is_empty() {
-        0
-    } else {
-        median(&others)
-    }
-}
-
 /// Signed step on the 33-bit timeline in (-2^32, 2^32].
-fn signed_delta(prev: u64, curr: u64) -> i64 {
+pub(crate) fn signed_delta(prev: u64, curr: u64) -> i64 {
     let raw = wrap33(curr.wrapping_sub(prev));
     if raw > (PTS_DTS_MOD >> 1) {
         (raw as i64) - (PTS_DTS_MOD as i64)
@@ -215,29 +209,177 @@ fn signed_delta(prev: u64, curr: u64) -> i64 {
     }
 }
 
-/// Jump iff signed_step > typical + JUMP_THRESHOLD or signed_step < -JUMP_THRESHOLD.
-/// Cold start (no samples anywhere): only a large backward step is a jump.
-fn is_jump(step_signed: i64, pid: u16, recent_steps: &RecentSteps) -> bool {
-    let thr = JUMP_THRESHOLD as i64;
-    if let Some(samples) = recent_steps.get(&pid) {
-        if !samples.is_empty() {
-            let typ = deque_median(samples);
-            return step_signed > typ + thr || step_signed < -thr;
-        }
-    }
-    let others: Vec<i64> = recent_steps
-        .values()
-        .filter(|v| !v.is_empty())
-        .map(deque_median)
-        .collect();
-    if !others.is_empty() {
-        let typ = median(&others);
-        return step_signed > typ + thr || step_signed < -thr;
-    }
-    step_signed < -thr
+/// Decides whether a track's next timestamp is believable.
+///
+/// Holds, per PID, the last output timestamp, the recent normal steps, and
+/// where the other tracks' output clock stood when that PID was last seen.
+/// Shared by the repairer and the auditor so both judge by one rule.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Timeline {
+    recent: HashMap<u16, VecDeque<i64>>,
+    last: HashMap<u16, u64>,
+    clock_at: HashMap<u16, u64>,
+    returned_at: Option<u64>,
+    /// Independent programs in one TS have unrelated clocks.
+    pub(crate) multi_program: bool,
 }
 
-fn push_recent(recent_steps: &mut RecentSteps, pid: u16, step_signed: i64) {
+impl Timeline {
+    fn reset(&mut self) {
+        self.recent.clear();
+        self.last.clear();
+        self.clock_at.clear();
+        self.returned_at = None;
+    }
+
+    pub(crate) fn last(&self, pid: u16) -> Option<u64> {
+        self.last.get(&pid).copied()
+    }
+
+    /// Median of pid's own recent steps, if it has any.
+    pub(crate) fn own_typical(&self, pid: u16) -> Option<i64> {
+        self.recent.get(&pid).filter(|v| !v.is_empty()).map(deque_median)
+    }
+
+    fn medians(&self) -> Vec<i64> {
+        self.recent
+            .values()
+            .filter(|v| !v.is_empty())
+            .map(deque_median)
+            .collect()
+    }
+
+    /// Median of pid's recent steps; else median of other PIDs'; else None.
+    pub(crate) fn typical(&self, pid: u16) -> Option<i64> {
+        self.own_typical(pid).or_else(|| {
+            let others = self.medians();
+            if others.is_empty() {
+                None
+            } else {
+                Some(median(&others))
+            }
+        })
+    }
+
+    /// Furthest output timestamp of any track except `skip`.
+    pub(crate) fn clock(&self, near: u64, skip: Option<u16>) -> Option<u64> {
+        self.last
+            .iter()
+            .filter(|(p, _)| Some(**p) != skip)
+            .map(|(_, &ts)| signed_delta(near, ts))
+            .max()
+            .map(|d| offset_ticks(near, d))
+    }
+
+    /// How far the other tracks have played since pid was last seen.
+    fn advance(&self, pid: u16) -> i64 {
+        let (Some(&prev), Some(&then)) = (self.last.get(&pid), self.clock_at.get(&pid)) else {
+            return 0;
+        };
+        self.clock(prev, Some(pid))
+            .map_or(0, |clock| signed_delta(then, clock).max(0))
+    }
+
+    fn normal_step(&self, pid: u16, prev: u64, ts: u64) -> bool {
+        let thr = JUMP_THRESHOLD as i64;
+        let step = signed_delta(prev, ts);
+        step >= -thr && self.typical(pid).is_none_or(|typ| step <= typ + thr)
+    }
+
+    /// True if pid skipped ahead or back after the others played without it.
+    pub(crate) fn is_returning(&self, pid: u16, ts: u64) -> bool {
+        self.last.get(&pid).is_some_and(|&prev| {
+            self.advance(pid) > AWAY_TICKS && !self.normal_step(pid, prev, ts)
+        })
+    }
+
+    /// True if another away track came back only just now.
+    fn companion_returned(&self, near: u64) -> bool {
+        match (self.returned_at, self.clock(near, None)) {
+            (Some(at), Some(clock)) => signed_delta(at, clock).abs() <= AWAY_TICKS,
+            _ => false,
+        }
+    }
+
+    /// Where a track cut in at a splice belongs: right after the clock.
+    fn resume_point(&self, near: u64, skip: u16) -> u64 {
+        let clock = self.clock(near, Some(skip)).unwrap_or(near);
+        offset_ticks(clock, self.medians().into_iter().min().unwrap_or(0))
+    }
+
+    /// None if ts is believable for pid, else the timestamp it should have.
+    ///
+    /// A step is normal when it is within JUMP_THRESHOLD of the typical step.
+    /// A longer forward step is still not a jump when the other tracks moved by
+    /// the same amount: the track sends large blocks (0.7 s audio PES are
+    /// common), changed its block size, or was away.
+    pub(crate) fn jump_target(&self, pid: u16, ts: u64) -> Option<u64> {
+        let thr = JUMP_THRESHOLD as i64;
+        let Some(&prev) = self.last.get(&pid) else {
+            if self.multi_program {
+                return None;
+            }
+            let clock = self.clock(ts, Some(pid))?;
+            if signed_delta(clock, ts).abs() <= NEW_TRACK_TOLERANCE {
+                return None;
+            }
+            return Some(self.resume_point(ts, pid));
+        };
+        if self.normal_step(pid, prev, ts) {
+            return None;
+        }
+
+        let step = signed_delta(prev, ts);
+        let advance = self.advance(pid);
+        if advance > AWAY_TICKS {
+            let tolerance = if self.companion_returned(prev) {
+                AWAY_TICKS
+            } else {
+                RETURN_TOLERANCE
+            };
+            let clock = self.clock(prev, Some(pid)).unwrap_or(prev);
+            if signed_delta(clock, ts).abs() <= tolerance {
+                return None;
+            }
+            return Some(self.resume_point(prev, pid));
+        }
+        let believable = if self.own_typical(pid).is_some() {
+            // Tighter: a real splice only just over the threshold must not hide
+            // behind the other track's ordinary progress.
+            step > 0 && (step - advance).abs() <= thr / 2
+        } else {
+            0 < step && step <= advance + thr
+        };
+        if believable {
+            return None;
+        }
+        Some(offset_ticks(prev, self.typical(pid).unwrap_or(0)))
+    }
+
+    /// Record pid's output timestamp; `learn` also samples its step.
+    pub(crate) fn accept(&mut self, pid: u16, ts: u64, learn: bool, returning: bool) {
+        if returning && !self.companion_returned(ts) {
+            self.returned_at = Some(ts);
+        }
+        if learn {
+            if let Some(&prev) = self.last.get(&pid) {
+                let step = signed_delta(prev, ts);
+                if step > 0 {
+                    push_recent(&mut self.recent, pid, step);
+                }
+            }
+        }
+        let clock = self.clock(ts, Some(pid)).unwrap_or(ts);
+        self.clock_at.insert(pid, clock);
+        self.last.insert(pid, ts);
+    }
+}
+
+fn offset_ticks(ts: u64, delta: i64) -> u64 {
+    (ts as i64 + delta).rem_euclid(PTS_DTS_MOD as i64) as u64
+}
+
+fn push_recent(recent_steps: &mut HashMap<u16, VecDeque<i64>>, pid: u16, step_signed: i64) {
     let bucket = recent_steps
         .entry(pid)
         .or_insert_with(|| VecDeque::with_capacity(RECENT_STEPS));
@@ -257,8 +399,7 @@ pub struct TsFixer {
     offset: u64,
     applied: HashMap<u16, u64>,
     video_pid: Option<u16>,
-    recent_steps: RecentSteps,
-    prev_out: HashMap<u16, u64>,
+    timeline: Timeline,
     pmt_pids: HashSet<u16>,
     audio_private_pids: HashSet<u16>,
     prev_cc: HashMap<u16, u8>,
@@ -279,8 +420,7 @@ impl TsFixer {
             offset: 0,
             applied: HashMap::new(),
             video_pid: None,
-            recent_steps: HashMap::new(),
-            prev_out: HashMap::new(),
+            timeline: Timeline::default(),
             pmt_pids: HashSet::new(),
             audio_private_pids: HashSet::new(),
             prev_cc: HashMap::new(),
@@ -298,10 +438,62 @@ impl TsFixer {
     /// unfillable gap while resetting per-PID cadence history and carry bytes
     /// so the resumed segment anchors cleanly without treating the gap as a splice.
     pub fn reset_cadence_keeping_offset(&mut self) {
-        self.prev_out.clear();
-        self.recent_steps.clear();
+        self.timeline.reset();
         self.prev_cc.clear();
         self.carry_len = 0;
+    }
+
+    /// Choose pid's offset for this PES, updating the shared one on a jump.
+    fn repair_offset(&mut self, pid: u16, timeline: u64, is_video: bool) -> u64 {
+        let tl = &self.timeline;
+        let new_track = tl.last(pid).is_none();
+        let mut own = self.applied.get(&pid).copied().unwrap_or(self.offset);
+        let ts = wrap33(timeline.wrapping_sub(own));
+        let returning = tl.is_returning(pid, ts);
+        let candidates: Vec<u64> = if returning && tl.companion_returned(ts) {
+            vec![self.offset, own]
+        } else if new_track {
+            let mut pids: Vec<u16> = self.applied.keys().copied().collect();
+            pids.sort_unstable();
+            core::iter::once(own)
+                .chain(pids.iter().map(|p| self.applied[p]))
+                .collect()
+        } else {
+            // Another track may have closed this same splice already.
+            vec![own, self.offset]
+        };
+        let target = tl.jump_target(pid, ts);
+        let fitting = candidates.into_iter().find(|c| {
+            tl.jump_target(pid, wrap33(timeline.wrapping_sub(*c)))
+                .is_none()
+        });
+        if let Some(candidate) = fitting {
+            own = candidate;
+            if returning {
+                self.offset = own;
+            }
+        } else if let Some(target) = target {
+            own = wrap33(timeline.wrapping_sub(target));
+            self.offset = own;
+            self.stats.jumps += 1;
+        }
+        let jumped = target.is_some();
+        if is_video {
+            let reference = self.video_pid.and_then(|v| self.applied.get(&v)).copied();
+            if self.video_pid.is_none()
+                || ((new_track || returning || jumped) && reference != Some(own))
+            {
+                self.video_pid = Some(pid);
+            }
+        }
+        self.applied.insert(pid, own);
+        self.timeline.accept(
+            pid,
+            wrap33(timeline.wrapping_sub(own)),
+            !(jumped || returning),
+            returning,
+        );
+        own
     }
 
     fn track_continuity(&mut self, packet: &[u8; TS_PACKET_SIZE], packet_pid: u16) {
@@ -347,7 +539,15 @@ impl TsFixer {
             if let Some(payload_off) = payload_offset_abs(packet, 0) {
                 if payload_off < TS_PACKET_SIZE {
                     if packet_pid == 0x0000 {
-                        parse_pat_section(packet, payload_off, TS_PACKET_SIZE, &mut self.pmt_pids);
+                        let programs = parse_pat_section(
+                            packet,
+                            payload_off,
+                            TS_PACKET_SIZE,
+                            &mut self.pmt_pids,
+                        );
+                        if programs > 1 {
+                            self.timeline.multi_program = true;
+                        }
                     } else if self.pmt_pids.contains(&packet_pid) {
                         parse_pmt_section(
                             packet,
@@ -368,36 +568,11 @@ impl TsFixer {
                             .copied()
                             .unwrap_or(self.offset);
                         if detects_jumps(stream_id, packet_pid, &self.audio_private_pids) {
-                            if VIDEO_STREAM_IDS.contains(&stream_id) {
-                                self.video_pid.get_or_insert(packet_pid);
-                            }
-                            own = self.applied.get(&packet_pid).copied().unwrap_or(self.offset);
-                            if let Some(&prev) = self.prev_out.get(&packet_pid) {
-                                let corrected = wrap33(timeline.wrapping_sub(own));
-                                let step = wrap33(corrected.wrapping_sub(prev));
-                                let step_signed = signed_delta(prev, corrected);
-                                if is_jump(step_signed, packet_pid, &self.recent_steps) {
-                                    let shared_step = signed_delta(
-                                        prev,
-                                        wrap33(timeline.wrapping_sub(self.offset)),
-                                    );
-                                    if !is_jump(shared_step, packet_pid, &self.recent_steps) {
-                                        own = self.offset;
-                                    } else {
-                                        let typ = typical_for(packet_pid, &self.recent_steps);
-                                        let m = PTS_DTS_MOD as i128;
-                                        own = ((own as i128) + (step as i128) - (typ as i128))
-                                            .rem_euclid(m) as u64;
-                                        self.offset = own;
-                                        self.stats.jumps += 1;
-                                    }
-                                } else if step_signed > 0 {
-                                    push_recent(&mut self.recent_steps, packet_pid, step_signed);
-                                }
-                            }
-                            self.applied.insert(packet_pid, own);
-                            self.prev_out
-                                .insert(packet_pid, wrap33(timeline.wrapping_sub(own)));
+                            own = self.repair_offset(
+                                packet_pid,
+                                timeline,
+                                VIDEO_STREAM_IDS.contains(&stream_id),
+                            );
                         }
 
                         if let (Some(pts_v), Some(off)) = (pts, pts_off) {
@@ -752,15 +927,20 @@ mod tests {
 
     #[test]
     fn cold_start_forward_step_establishes_typical() {
-        let mut recent = RecentSteps::new();
+        let mut tl = Timeline::default();
+        let start = 1_000_000u64;
+        let is_jump = |tl: &Timeline, step: i64| {
+            tl.jump_target(0x100, offset_ticks(start, step)).is_some()
+        };
+        tl.accept(0x100, start, true, false);
         // No samples anywhere: forward 45000 is not a jump.
-        assert!(!is_jump(45_000, 0x100, &recent));
-        assert!(is_jump(-50_000, 0x100, &recent));
-        push_recent(&mut recent, 0x100, 45_000);
+        assert!(!is_jump(&tl, 45_000));
+        assert!(is_jump(&tl, -50_000));
+        push_recent(&mut tl.recent, 0x100, 45_000);
         // With typical 45000, need > 90000 to jump forward.
-        assert!(!is_jump(45_000, 0x100, &recent));
-        assert!(!is_jump(90_000, 0x100, &recent));
-        assert!(is_jump(90_001, 0x100, &recent));
+        assert!(!is_jump(&tl, 45_000));
+        assert!(!is_jump(&tl, 90_000));
+        assert!(is_jump(&tl, 90_001));
     }
 
     #[test]
@@ -785,15 +965,30 @@ mod tests {
 
     #[test]
     fn typical_for_median_of_window_and_fallback() {
-        let mut recent = RecentSteps::new();
-        for s in [100i64, 300, 200, 400] {
-            push_recent(&mut recent, 1, s);
+        let mut tl = Timeline::default();
+        for step in [100i64, 300, 200, 400] {
+            push_recent(&mut tl.recent, 1, step);
         }
         // sorted [100,200,300,400], len//2 = 2 → 300
-        assert_eq!(typical_for(1, &recent), 300);
+        assert_eq!(tl.typical(1), Some(300));
         // PID 9 falls back to median of other PIDs' medians (=300)
-        assert_eq!(typical_for(9, &recent), 300);
-        assert_eq!(typical_for(9, &RecentSteps::new()), 0);
+        assert_eq!(tl.typical(9), Some(300));
+        assert_eq!(Timeline::default().typical(9), None);
+    }
+
+    #[test]
+    fn long_audio_blocks_beside_video_are_not_jumps() {
+        let mut data = Vec::new();
+        for block in 0..10u64 {
+            data.extend_from_slice(&pes_packet(0x101, 0xc0, 900_000 + block * 63_360, None));
+            for frame in 0..18u64 {
+                let ts = 900_000 + block * 63_360 + frame * 3_520;
+                data.extend_from_slice(&pes_packet(0x100, 0xe0, ts, None));
+            }
+        }
+        let original = data.clone();
+        assert_eq!(fix_timestamps(&mut data).unwrap().jumps, 0);
+        assert_eq!(data, original);
     }
 
     #[test]

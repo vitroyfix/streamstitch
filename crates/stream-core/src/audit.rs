@@ -3,13 +3,15 @@
 //! Analyzes 188-byte MPEG-TS streams for cadence-relative splices, continuity
 //! gaps (dropped packets), PCR jumps/drift, and A/V skew drift.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::pes;
-use crate::ts::{pid, wrap33, PTS_DTS_MOD, TS_PACKET_SIZE, TS_SYNC};
-use crate::tsfix::{JUMP_THRESHOLD, RECENT_STEPS, TS_NULL_PID};
+use crate::ts::{pid, wrap33, TS_PACKET_SIZE, TS_SYNC};
+use crate::tsfix::{signed_delta, Timeline, JUMP_THRESHOLD, TS_NULL_PID};
 
 pub const CLOCK_HZ: u64 = 90_000;
+/// Audio and video ending this much further apart than they started = lost sync.
+pub const AV_DESYNC_TICKS: i64 = 3 * 90_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PidRole {
@@ -51,6 +53,7 @@ pub enum FindingKind {
     PcrJump,
     ContinuityGap,
     InvalidSync,
+    AvDesync,
 }
 
 impl FindingKind {
@@ -61,6 +64,7 @@ impl FindingKind {
             FindingKind::PcrJump => "pcr_jump",
             FindingKind::ContinuityGap => "continuity_gap",
             FindingKind::InvalidSync => "invalid_sync",
+            FindingKind::AvDesync => "av_desync",
         }
     }
 }
@@ -117,6 +121,7 @@ pub struct AuditReport {
     pub pcr_jump_count: usize,
     pub continuity_error_count: usize,
     pub estimated_dropped_packets: usize,
+    pub av_desync_count: usize,
     pub initial_av_skew_ms: Option<f64>,
     pub final_av_skew_ms: Option<f64>,
     pub max_av_skew_ms: Option<f64>,
@@ -131,6 +136,7 @@ pub struct AuditPolicy {
     pub max_jumps: Option<usize>,
     pub max_pcr_jumps: Option<usize>,
     pub max_continuity_errors: Option<usize>,
+    pub max_av_desyncs: Option<usize>,
     pub max_av_skew_ms: Option<f64>,
     pub max_av_skew_drift_ms: Option<f64>,
     pub max_pcr_drift_ms: Option<f64>,
@@ -142,6 +148,7 @@ impl AuditPolicy {
             max_jumps: Some(0),
             max_pcr_jumps: Some(0),
             max_continuity_errors: Some(0),
+            max_av_desyncs: Some(0),
             max_av_skew_ms: None,
             max_av_skew_drift_ms: None,
             max_pcr_drift_ms: None,
@@ -177,6 +184,14 @@ pub fn evaluate_policy(report: &AuditReport, policy: &AuditPolicy) -> Result<(),
             ));
         }
     }
+    if let Some(max) = policy.max_av_desyncs {
+        if report.av_desync_count > max {
+            violations.push(format!(
+                "av_desync_count {} > max_av_desyncs {}",
+                report.av_desync_count, max
+            ));
+        }
+    }
     if let (Some(max), Some(val)) = (policy.max_av_skew_ms, report.max_av_skew_ms) {
         if val > max {
             violations.push(format!("max_av_skew_ms {:.3} > {:.3}", val, max));
@@ -199,24 +214,14 @@ pub fn evaluate_policy(report: &AuditReport, policy: &AuditPolicy) -> Result<(),
     }
 }
 
-fn signed_delta(prev: u64, curr: u64) -> i64 {
-    let raw = wrap33(curr.wrapping_sub(prev));
-    if raw > (PTS_DTS_MOD >> 1) {
-        (raw as i64) - (PTS_DTS_MOD as i64)
-    } else {
-        raw as i64
-    }
-}
-
-fn median(values: &[i64]) -> i64 {
-    let mut ordered = values.to_vec();
-    ordered.sort_unstable();
-    ordered[ordered.len() / 2]
-}
-
-fn deque_median(samples: &VecDeque<i64>) -> i64 {
-    let tmp: Vec<i64> = samples.iter().copied().collect();
-    median(&tmp)
+/// True if a long PCR step matches what the tracks played meanwhile.
+fn pcr_step_explained(rule: &Timeline, clock_then: Option<u64>, delta: i64) -> bool {
+    let Some(then) = clock_then else {
+        return false;
+    };
+    rule.clock(then, None).is_some_and(|now| {
+        (delta - signed_delta(then, now)).abs() <= JUMP_THRESHOLD as i64 / 2
+    })
 }
 
 fn payload_offset_abs(pkt: &[u8]) -> Option<usize> {
@@ -247,29 +252,32 @@ fn pcr_base_from_packet(pkt: &[u8]) -> Option<u64> {
     )
 }
 
-fn parse_pat(pkt: &[u8], payload_off: usize, pmt_pids: &mut HashSet<u16>) {
+fn parse_pat(pkt: &[u8], payload_off: usize, pmt_pids: &mut HashSet<u16>) -> usize {
     if payload_off >= TS_PACKET_SIZE {
-        return;
+        return 0;
     }
     let sec = payload_off + 1 + pkt[payload_off] as usize;
     if sec + 3 > TS_PACKET_SIZE || pkt[sec] != 0x00 || (pkt[sec + 1] & 0x80) == 0 {
-        return;
+        return 0;
     }
     let sec_len = (((pkt[sec + 1] & 0x0f) as usize) << 8) | pkt[sec + 2] as usize;
     let sec_end = sec + 3 + sec_len;
     if sec_len < 9 || sec_end > TS_PACKET_SIZE {
-        return;
+        return 0;
     }
     let body_end = sec_end - 4;
     let mut pos = sec + 8;
+    let mut programs = 0;
     while pos + 4 <= body_end {
         let prog = (u16::from(pkt[pos]) << 8) | u16::from(pkt[pos + 1]);
         let prog_pid = ((u16::from(pkt[pos + 2] & 0x1f)) << 8) | u16::from(pkt[pos + 3]);
         if prog != 0 {
             pmt_pids.insert(prog_pid);
+            programs += 1;
         }
         pos += 4;
     }
+    programs
 }
 
 fn descriptors_indicate_ac3(buf: &[u8], start: usize, end: usize) -> bool {
@@ -375,8 +383,11 @@ fn classify_stream_id(stream_id: u8, packet_pid: u16, ac3_pids: &HashSet<u16>) -
 pub fn audit_mpegts(data: &[u8]) -> AuditReport {
     let n_packets = data.len() / TS_PACKET_SIZE;
     let mut pid_map: BTreeMap<u16, PidAudit> = BTreeMap::new();
-    let mut recent_steps: HashMap<u16, VecDeque<i64>> = HashMap::new();
-    let mut prev_ts: HashMap<u16, u64> = HashMap::new();
+    let mut rule = Timeline::default();
+    // Per PID, the total of the jumps already reported, so one splice is
+    // reported once per track and later steps are judged on a healed timeline.
+    let mut healed: HashMap<u16, u64> = HashMap::new();
+    let mut clock_at_pcr: HashMap<u16, Option<u64>> = HashMap::new();
     let mut prev_pcr: HashMap<u16, u64> = HashMap::new();
     let mut prev_cc: HashMap<u16, u8> = HashMap::new();
     let mut pmt_pids: HashSet<u16> = HashSet::new();
@@ -390,6 +401,9 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
     let mut primary_audio_pid: Option<u16> = None;
     let mut last_video_ts: Option<u64> = None;
     let mut last_audio_ts: Option<u64> = None;
+    let mut first_video_ts: Option<u64> = None;
+    let mut first_audio_ts: Option<u64> = None;
+    let mut last_audio_index = 0usize;
     let mut initial_av_skew_ms: Option<f64> = None;
     let mut final_av_skew_ms: Option<f64> = None;
     let mut max_av_skew_ms: Option<f64> = None;
@@ -476,7 +490,11 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
             entry.pcr_samples += 1;
             if let Some(&prev) = prev_pcr.get(&pkt_pid) {
                 let delta = signed_delta(prev, pcr_base);
-                if !discontinuity && delta.abs() > thr {
+                let clock_then = clock_at_pcr.get(&pkt_pid).copied().flatten();
+                if !discontinuity
+                    && delta.abs() > thr
+                    && !pcr_step_explained(&rule, clock_then, delta)
+                {
                     entry.pcr_jumps += 1;
                     findings.push(AuditFinding {
                         kind: FindingKind::PcrJump,
@@ -491,6 +509,7 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
                 }
             }
             prev_pcr.insert(pkt_pid, pcr_base);
+            clock_at_pcr.insert(pkt_pid, rule.clock(pcr_base, None));
             last_pcr_global = Some(pcr_base);
         }
 
@@ -499,7 +518,9 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
             if let Some(payload_off) = payload_offset_abs(pkt) {
                 if payload_off < TS_PACKET_SIZE {
                     if pkt_pid == 0x0000 {
-                        parse_pat(pkt, payload_off, &mut pmt_pids);
+                        if parse_pat(pkt, payload_off, &mut pmt_pids) > 1 {
+                            rule.multi_program = true;
+                        }
                     } else if pmt_pids.contains(&pkt_pid) {
                         entry.role = PidRole::Psi;
                         parse_pmt(pkt, payload_off, &mut ac3_pids);
@@ -516,68 +537,55 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
                         }
 
                         if role.is_media() {
-                            if let Some(&prev) = prev_ts.get(&pkt_pid) {
-                                let step_signed = signed_delta(prev, timeline);
-                                let typ_opt = recent_steps
-                                    .get(&pkt_pid)
-                                    .filter(|v| !v.is_empty())
-                                    .map(deque_median)
-                                    .or_else(|| {
-                                        let others: Vec<i64> = recent_steps
-                                            .values()
-                                            .filter(|v| !v.is_empty())
-                                            .map(deque_median)
-                                            .collect();
-                                        if others.is_empty() {
-                                            None
-                                        } else {
-                                            Some(median(&others))
-                                        }
-                                    });
-                                let jumped = match typ_opt {
-                                    Some(typ) => step_signed > typ + thr || step_signed < -thr,
-                                    None => step_signed < -thr,
-                                };
-                                if jumped {
-                                    entry.jumps += 1;
-                                    let typ = typ_opt.unwrap_or(0);
-                                    let excess = step_signed - typ;
-                                    findings.push(AuditFinding {
-                                        kind: if step_signed > 0 {
-                                            FindingKind::ForwardJump
-                                        } else {
-                                            FindingKind::BackwardJump
-                                        },
-                                        packet_index: idx,
-                                        pid: pkt_pid,
-                                        delta_ticks: Some(step_signed),
-                                        missing_sec: Some((excess as f64) / (CLOCK_HZ as f64)),
-                                        expected_cc: None,
-                                        actual_cc: None,
-                                        estimated_dropped: None,
-                                    });
-                                } else if step_signed > 0 {
-                                    let bucket = recent_steps
-                                        .entry(pkt_pid)
-                                        .or_insert_with(|| VecDeque::with_capacity(RECENT_STEPS));
-                                    if bucket.len() == RECENT_STEPS {
-                                        bucket.pop_front();
-                                    }
-                                    bucket.push_back(step_signed);
-                                }
+                            let mut ts =
+                                wrap33(timeline.wrapping_sub(*healed.get(&pkt_pid).unwrap_or(&0)));
+                            let returning = rule.is_returning(pkt_pid, ts);
+                            let target = rule.jump_target(pkt_pid, ts);
+                            if let Some(target) = target {
+                                entry.jumps += 1;
+                                let base = rule
+                                    .last(pkt_pid)
+                                    .or_else(|| rule.clock(ts, Some(pkt_pid)))
+                                    .unwrap_or(ts);
+                                let delta = signed_delta(base, ts);
+                                let excess = signed_delta(target, ts);
+                                findings.push(AuditFinding {
+                                    kind: if delta > 0 {
+                                        FindingKind::ForwardJump
+                                    } else {
+                                        FindingKind::BackwardJump
+                                    },
+                                    packet_index: idx,
+                                    pid: pkt_pid,
+                                    delta_ticks: Some(delta),
+                                    missing_sec: Some((excess as f64) / (CLOCK_HZ as f64)),
+                                    expected_cc: None,
+                                    actual_cc: None,
+                                    estimated_dropped: None,
+                                });
+                                healed.insert(pkt_pid, wrap33(timeline.wrapping_sub(target)));
+                                ts = target;
                             }
-                            prev_ts.insert(pkt_pid, timeline);
+                            rule.accept(
+                                pkt_pid,
+                                ts,
+                                !(target.is_some() || returning),
+                                returning,
+                            );
 
                             // Track primary video vs primary audio skew
                             if role == PidRole::Video {
                                 let vpid = *primary_video_pid.get_or_insert(pkt_pid);
                                 if pkt_pid == vpid {
                                     last_video_ts = Some(timeline);
+                                    first_video_ts.get_or_insert(timeline);
                                 }
                             } else if role.is_audio() {
                                 let apid = *primary_audio_pid.get_or_insert(pkt_pid);
                                 if pkt_pid == apid {
                                     last_audio_ts = Some(timeline);
+                                    last_audio_index = idx;
+                                    first_audio_ts.get_or_insert(timeline);
                                 }
                             }
                             if let (Some(v), Some(a)) = (last_video_ts, last_audio_ts) {
@@ -597,6 +605,26 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
         }
     }
 
+    let mut av_desync_count = 0usize;
+    if let (Some(v0), Some(v1), Some(a0), Some(a1)) =
+        (first_video_ts, last_video_ts, first_audio_ts, last_audio_ts)
+    {
+        let slip = signed_delta(v1, a1) - signed_delta(v0, a0);
+        if slip.abs() > AV_DESYNC_TICKS {
+            av_desync_count = 1;
+            findings.push(AuditFinding {
+                kind: FindingKind::AvDesync,
+                packet_index: last_audio_index,
+                pid: primary_audio_pid.unwrap_or(0),
+                delta_ticks: Some(slip),
+                missing_sec: Some((slip as f64) / (CLOCK_HZ as f64)),
+                expected_cc: None,
+                actual_cc: None,
+                estimated_dropped: None,
+            });
+        }
+    }
+
     let mut pids: Vec<PidAudit> = Vec::with_capacity(pid_map.len());
     let mut jump_count = 0usize;
     let mut pcr_jump_count = 0usize;
@@ -604,11 +632,7 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
     let mut estimated_dropped_packets = 0usize;
 
     for (p, mut info) in pid_map {
-        if let Some(samples) = recent_steps.get(&p) {
-            if !samples.is_empty() {
-                info.typical_step_ticks = Some(deque_median(samples));
-            }
-        }
+        info.typical_step_ticks = rule.own_typical(p);
         jump_count += info.jumps;
         pcr_jump_count += info.pcr_jumps;
         continuity_error_count += info.continuity_errors;
@@ -624,7 +648,11 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
 
     let verdict = if valid_sync_packets == 0 || bad_sync_packets > 0 {
         AuditVerdict::InvalidStream
-    } else if jump_count == 0 && pcr_jump_count == 0 && continuity_error_count == 0 {
+    } else if jump_count == 0
+        && pcr_jump_count == 0
+        && continuity_error_count == 0
+        && av_desync_count == 0
+    {
         AuditVerdict::Clean
     } else {
         AuditVerdict::AnomaliesDetected
@@ -638,6 +666,7 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
         pcr_jump_count,
         continuity_error_count,
         estimated_dropped_packets,
+        av_desync_count,
         initial_av_skew_ms,
         final_av_skew_ms,
         max_av_skew_ms,

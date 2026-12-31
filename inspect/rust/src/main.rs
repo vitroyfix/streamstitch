@@ -113,17 +113,19 @@ fn main() -> ExitCode {
             if policy.max_continuity_errors.is_none() {
                 policy.max_continuity_errors = Some(0);
             }
+            policy.max_av_desyncs = Some(0);
         }
         let report = audit_mpegts(&data);
         let _ = writeln!(
             out,
-            "verdict={} packets={} jumps={} pcr_jumps={} continuity_errors={} dropped={} findings={}",
+            "verdict={} packets={} jumps={} pcr_jumps={} continuity_errors={} dropped={} av_desyncs={} findings={}",
             report.verdict.as_str(),
             report.packets,
             report.jump_count,
             report.pcr_jump_count,
             report.continuity_error_count,
             report.estimated_dropped_packets,
+            report.av_desync_count,
             report.findings.len()
         );
         for p in &report.pids {
