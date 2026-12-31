@@ -55,6 +55,21 @@ Package `@streamstitch/stream-utils` (Node 22.6+, no runtime dependencies) expor
 - `decodePng` — 8-bit RGB PNG decode (IDAT concat, bounded inflate, filters 0–4)
 - `pngToSegment` / `extractSegmentFromPixels` — PNG carrier → MPEG-TS segment (with payload and inflated-size caps)
 
+### Web Studio (StreamDoctor)
+
+Zero-bundler, local-first browser studio (`web/`) powered directly by `stream_wasm.wasm`:
+
+- Interactive 90 kHz PTS/DTS/PCR step oscilloscope (Input / Healed / Overlay views + hover packet inspector)
+- Side-by-side **Before vs. After** MP4 playback remuxed entirely client-side in WebAssembly (no FFmpeg, no uploads)
+- Multi-segment `.ts` drag-and-drop stitcher, live StreamChaos fault buttons, StreamLens forensic table + JSON export, and TIKTIKPX PNG carrier packer/verifier
+
+Run locally after `make fixtures`:
+
+```sh
+make web
+# → open http://127.0.0.1:8080
+```
+
 ### Rust
 
 - `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, PNG carrier codec, and zero-FFmpeg H.264/AAC → fast-start MP4 remuxer (`remux_ts_to_mp4`, `repair_and_remux_mp4`)
@@ -170,6 +185,21 @@ python3 encode/python/pack_png_ts.py unpack -o fixtures/out/unpacked \
 `pack` options: `-o/--output`, `--width`, `--height`, `--filter {0,1,2,3,4}`, `--fps` (default 1).  
 `unpack` options: `-o/--output` (a `.ts` file for one segment, or a directory for many).
 
+### Web Studio (StreamDoctor)
+
+Zero-bundler, local-first browser studio (`web/`) powered directly by `stream_wasm.wasm`:
+
+- Interactive 90 kHz PTS/DTS/PCR step oscilloscope (Input / Healed / Overlay views + hover packet inspector)
+- Side-by-side **Before vs. After** MP4 playback remuxed entirely client-side in WebAssembly (no FFmpeg, no uploads)
+- Multi-segment `.ts` drag-and-drop stitcher, live StreamChaos fault buttons, StreamLens forensic table + JSON export, and TIKTIKPX PNG carrier packer/verifier
+
+Run locally after `make fixtures`:
+
+```sh
+make web
+# → open http://127.0.0.1:8080
+```
+
 ### Rust CLIs
 
 After `cargo build --workspace`:
@@ -268,6 +298,7 @@ inspect/            timeline, MP4 diagnostics, StreamLens audit (python/, rust/)
 repair/             timestamp repair and remux        (python/, rust/)
 encode/             PNG carrier packing               (python/, rust/)
 chaos/              StreamChaos fault injector        (python/, rust/)
+web/                StreamDoctor Web Studio           (HTML/CSS/JS + raw WASM bridge)
 packages/
   stream-utils/     @streamstitch/stream-utils (Node 22.6+, no runtime deps)
 crates/
@@ -325,6 +356,10 @@ Each item is ticked only once it runs and its tests pass.
 **Chaos & Forensics (Phase 2)**
 - [x] StreamChaos fault injector (`chaos/python/inject_fault.py`, `chaos-rust`, TS `injectFaults`) — byte-identical across all three languages
 - [x] StreamLens forensic auditor & CI contract gate (`inspect/python/audit_stream.py`, `inspect-rust --audit`, TS `auditMpegTs` / `evaluateAuditPolicy`)
+
+**Web Studio (Phase 4)**
+- [x] StreamDoctor browser oscilloscope, side-by-side WASM MP4 repair deck, chaos lab, forensic audit view, and PNG carrier verifier (`web/`, `make web`)
+- [x] End-to-end `stream_wasm.wasm` execution & parity test (`tests/test_wasm.py`)
 
 ## Contributing
 

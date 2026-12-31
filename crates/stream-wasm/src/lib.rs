@@ -215,3 +215,210 @@ impl Default for WasmTsFixer {
         Self::new()
     }
 }
+
+/// Export per-PID PES/PCR timeline samples as compact JSON for oscilloscope plotting.
+#[wasm_bindgen]
+pub fn ts_timeline_json(data: &[u8]) -> Result<String, JsValue> {
+    build_timeline_json(data).map_err(|e| JsValue::from_str(&e))
+}
+
+fn build_timeline_json(data: &[u8]) -> Result<String, String> {
+    use std::collections::HashMap;
+    use stream_core::PTS_DTS_MOD;
+
+    let events = inspect_timeline(data).map_err(|e| e.to_string())?;
+    let mut last_pes: HashMap<u16, u64> = HashMap::new();
+    let mut last_pcr: HashMap<u16, u64> = HashMap::new();
+    let signed_step = |prev: u64, cur: u64| -> i64 {
+        let raw = wrap33(cur.wrapping_sub(prev));
+        if raw > (PTS_DTS_MOD >> 1) {
+            (raw as i64) - (PTS_DTS_MOD as i64)
+        } else {
+            raw as i64
+        }
+    };
+
+    let mut out = String::with_capacity(events.len() * 64 + 64);
+    out.push_str("{\"clock_hz\":90000,\"jump_threshold\":45000,\"events\":[");
+    let mut first = true;
+    for ev in &events {
+        if let Some(ref pd) = ev.pts_dts {
+            if let Some(tl) = pd.dts.or(pd.pts) {
+                let step = last_pes.get(&ev.pid).map(|&p| signed_step(p, tl));
+                last_pes.insert(ev.pid, tl);
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                let step_s = step.map_or_else(|| "null".to_string(), |v| v.to_string());
+                let pts_s = pd.pts.map_or_else(|| "null".to_string(), |v| v.to_string());
+                let dts_s = pd.dts.map_or_else(|| "null".to_string(), |v| v.to_string());
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"pes\",\"idx\":{},\"pid\":{},\"pts\":{},\"dts\":{},\"tl\":{},\"step\":{}}}",
+                    ev.packet_index, ev.pid, pts_s, dts_s, tl, step_s
+                );
+            }
+        }
+        if let Some(ref pcr) = ev.pcr {
+            let step = last_pcr.get(&ev.pid).map(|&p| signed_step(p, pcr.base));
+            last_pcr.insert(ev.pid, pcr.base);
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let step_s = step.map_or_else(|| "null".to_string(), |v| v.to_string());
+            let _ = write!(
+                out,
+                "{{\"kind\":\"pcr\",\"idx\":{},\"pid\":{},\"tl\":{},\"step\":{}}}",
+                ev.packet_index, ev.pid, pcr.base, step_s
+            );
+        }
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-tooling raw C-ABI exports (usable directly via WebAssembly.instantiate)
+// ---------------------------------------------------------------------------
+
+use std::cell::RefCell;
+
+thread_local! {
+    static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ERROR_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn set_result(bytes: Vec<u8>) -> i32 {
+    RESULT_BUF.with(|b| *b.borrow_mut() = bytes);
+    ERROR_BUF.with(|b| b.borrow_mut().clear());
+    0
+}
+
+fn set_error(msg: impl Into<String>) -> i32 {
+    RESULT_BUF.with(|b| b.borrow_mut().clear());
+    ERROR_BUF.with(|b| *b.borrow_mut() = msg.into().into_bytes());
+    -1
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(len);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
+/// # Safety
+/// `ptr` must have been allocated by `wasm_alloc(len)` and not freed yet.
+#[no_mangle]
+pub unsafe extern "C" fn wasm_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() {
+        drop(Vec::from_raw_parts(ptr, 0, len));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_result_ptr() -> *const u8 {
+    RESULT_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_result_len() -> usize {
+    RESULT_BUF.with(|b| b.borrow().len())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_error_ptr() -> *const u8 {
+    ERROR_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_error_len() -> usize {
+    ERROR_BUF.with(|b| b.borrow().len())
+}
+
+unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(ptr, len)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_fix(ptr: *const u8, len: usize) -> i32 {
+    let mut buf = slice_from_raw(ptr, len).to_vec();
+    match fix_timestamps(&mut buf) {
+        Ok(_) => set_result(buf),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_remux_mp4(ptr: *const u8, len: usize) -> i32 {
+    match remux_ts_to_mp4(slice_from_raw(ptr, len)) {
+        Ok(mp4) => set_result(mp4),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_repair_to_mp4(ptr: *const u8, len: usize) -> i32 {
+    match repair_and_remux_mp4(slice_from_raw(ptr, len)) {
+        Ok((mp4, _)) => set_result(mp4),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_audit_json(ptr: *const u8, len: usize) -> i32 {
+    set_result(ts_audit_json(slice_from_raw(ptr, len)).into_bytes())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_timeline_json(ptr: *const u8, len: usize) -> i32 {
+    match build_timeline_json(slice_from_raw(ptr, len)) {
+        Ok(s) => set_result(s.into_bytes()),
+        Err(e) => set_error(e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_chaos_jump(
+    ptr: *const u8,
+    len: usize,
+    at_packet: u32,
+    delta_ticks: f64,
+) -> i32 {
+    let out = ts_chaos_jump(slice_from_raw(ptr, len), at_packet, delta_ticks);
+    set_result(out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_ts_chaos_drop_packets(
+    ptr: *const u8,
+    len: usize,
+    at_packet: u32,
+    count: u32,
+) -> i32 {
+    let out = ts_chaos_drop_packets(slice_from_raw(ptr, len), at_packet, count);
+    set_result(out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_png_pack(ptr: *const u8, len: usize, width: u32) -> i32 {
+    match pack_carrier(slice_from_raw(ptr, len), width) {
+        Ok(png) => set_result(png),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_png_unpack(ptr: *const u8, len: usize) -> i32 {
+    match unpack_carrier(slice_from_raw(ptr, len)) {
+        Ok(ts) => set_result(ts),
+        Err(e) => set_error(e.to_string()),
+    }
+}

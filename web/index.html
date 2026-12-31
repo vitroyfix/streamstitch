@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Streamstitch — StreamDoctor Studio</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <img src="/assets/icon.svg" alt="Streamstitch" />
+        <div>
+          <div class="brand-title">StreamDoctor Studio</div>
+          <div class="brand-sub">Client-side MPEG-TS oscilloscope, chaos lab, forensic auditor, and zero-FFmpeg MP4 remuxer</div>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="engine-pill" id="engine-pill">
+          <span class="engine-dot" id="engine-dot"></span>
+          <span id="engine-status">Loading stream_wasm.wasm...</span>
+        </div>
+        <button class="btn" id="btn-sample-jump" type="button">Load 0.6 s splice</button>
+        <button class="btn" id="btn-sample-clean" type="button">Load clean</button>
+        <button class="btn" id="btn-sample-64s" type="button">Load 64 s jump</button>
+        <label class="btn" for="file-input">
+          Open .ts file(s)
+          <input id="file-input" type="file" accept=".ts,.m2ts,video/mp2t" multiple hidden />
+        </label>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="source-strip" id="drop-zone">
+        <div class="source-meta">
+          <span class="source-name" id="source-name">No stream loaded</span>
+          <span class="source-detail" id="source-detail">Drop one or more .ts segments here to stitch, inspect, and repair locally in WebAssembly</span>
+        </div>
+        <div class="toolbar">
+          <button class="btn" id="btn-export-json" type="button" disabled>Export forensic JSON</button>
+          <button class="btn" id="btn-download-ts" type="button" disabled>Download fixed .ts</button>
+          <button class="btn" id="btn-download-mp4" type="button" disabled>Download fixed .mp4</button>
+        </div>
+      </section>
+
+      <section class="scope-frame" aria-label="Stream timeline oscilloscope">
+        <div class="panel-head">
+          <div class="panel-title">PTS / DTS / PCR step oscilloscope (90 kHz clock)</div>
+          <div class="scope-controls">
+            <label class="legend-toggle">
+              <input type="checkbox" id="toggle-video" checked />
+              <span class="swatch" style="background: var(--video)"></span>
+              Video
+            </label>
+            <label class="legend-toggle">
+              <input type="checkbox" id="toggle-audio" checked />
+              <span class="swatch" style="background: var(--audio)"></span>
+              Audio
+            </label>
+            <label class="legend-toggle">
+              <input type="checkbox" id="toggle-pcr" checked />
+              <span class="swatch" style="background: var(--pcr)"></span>
+              PCR
+            </label>
+            <div class="segmented" role="group" aria-label="Trace view">
+              <button type="button" id="view-input" class="active">Input</button>
+              <button type="button" id="view-healed">Healed</button>
+              <button type="button" id="view-overlay">Overlay</button>
+            </div>
+          </div>
+        </div>
+        <div class="scope-canvas-wrap">
+          <canvas id="scope-canvas"></canvas>
+        </div>
+        <div class="scope-readout">
+          <span id="scope-hover">Move pointer across scope to inspect packet timestamps</span>
+          <span id="scope-scale">Threshold: +500 ms (45,000 ticks above PID cadence)</span>
+        </div>
+      </section>
+
+      <section class="deck-grid">
+        <article class="monitor">
+          <div class="panel-head">
+            <span class="panel-title">Before — Raw remux (WASM)</span>
+            <span class="verdict-badge" id="before-badge">—</span>
+          </div>
+          <div class="monitor-body">
+            <div class="video-shell">
+              <video id="video-before" controls playsinline hidden></video>
+              <div class="video-placeholder" id="placeholder-before">Load a stream to remux and preview without FFmpeg</div>
+            </div>
+            <div class="monitor-foot">
+              <span class="mono" id="before-meta">No MP4 generated</span>
+              <button class="btn" id="btn-sync-play" type="button" disabled>Play both synced</button>
+            </div>
+          </div>
+        </article>
+
+        <aside class="control-column">
+          <div class="panel-head">
+            <span class="panel-title">Repair &amp; Chaos Lab</span>
+          </div>
+          <div class="control-body">
+            <div class="control-group">
+              <div class="group-label">Repair pipeline</div>
+              <button class="btn btn-primary" id="btn-heal" type="button" disabled>Heal &amp; remux in WASM</button>
+              <div class="perf-readout" id="perf-readout">
+                <div>Status: waiting for input</div>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="control-group">
+              <div class="group-label">StreamChaos fault injection</div>
+              <div class="btn-stack">
+                <button class="btn btn-fault" id="btn-chaos-0p6s" type="button" disabled>Inject +0.6 s splice (midpoint)</button>
+                <button class="btn btn-fault" id="btn-chaos-64s" type="button" disabled>Inject +64 s splice (midpoint)</button>
+                <button class="btn btn-fault" id="btn-chaos-drop" type="button" disabled>Drop 2 packets (continuity gap)</button>
+                <button class="btn" id="btn-reset-input" type="button" disabled>Reset to original bytes</button>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <article class="monitor">
+          <div class="panel-head">
+            <span class="panel-title">After — Healed remux (WASM)</span>
+            <span class="verdict-badge" id="after-badge">—</span>
+          </div>
+          <div class="monitor-body">
+            <div class="video-shell">
+              <video id="video-after" controls playsinline hidden></video>
+              <div class="video-placeholder" id="placeholder-after">Run Heal &amp; remux in WASM to compare side by side</div>
+            </div>
+            <div class="monitor-foot">
+              <span class="mono" id="after-meta">Waiting for repair</span>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section class="bottom-grid">
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">StreamLens forensic audit</span>
+            <span class="verdict-badge" id="audit-verdict">—</span>
+          </div>
+          <div class="metrics-row" id="metrics-row">
+            <div class="metric-cell"><div class="metric-k">Packets</div><div class="metric-v">—</div></div>
+            <div class="metric-cell"><div class="metric-k">PES jumps</div><div class="metric-v">—</div></div>
+            <div class="metric-cell"><div class="metric-k">PCR jumps</div><div class="metric-v">—</div></div>
+            <div class="metric-cell"><div class="metric-k">Continuity gaps</div><div class="metric-v">—</div></div>
+            <div class="metric-cell"><div class="metric-k">A/V skew drift</div><div class="metric-v">—</div></div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>PID</th>
+                  <th>Role</th>
+                  <th class="num">Packets</th>
+                  <th class="num">PES</th>
+                  <th class="num">Cadence (ticks)</th>
+                  <th class="num">Jumps</th>
+                  <th class="num">CC gaps</th>
+                </tr>
+              </thead>
+              <tbody id="pid-table-body">
+                <tr><td colspan="7" style="color: var(--muted)">Load an MPEG-TS file to inspect PIDs</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <ul class="findings-list" id="findings-list">
+            <li class="ok">No findings yet.</li>
+          </ul>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <span class="panel-title">TIKTIKPX PNG carrier lab</span>
+          </div>
+          <div class="carrier-body">
+            <div class="toolbar">
+              <button class="btn" id="btn-pack-png" type="button" disabled>Pack active .ts into PNG</button>
+              <button class="btn" id="btn-verify-png" type="button" disabled>Unpack &amp; verify byte-exact</button>
+              <button class="btn" id="btn-download-png" type="button" disabled>Download PNG</button>
+            </div>
+            <div class="carrier-preview" id="carrier-preview">
+              <span class="video-placeholder">Pack a segment to inspect its lossless RGB carrier frame</span>
+            </div>
+            <div class="perf-readout" id="carrier-meta">
+              <div>Layout: 8 B magic (TIKTIKPX) + 4 B length + gzip payload</div>
+            </div>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <div class="status-toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
