@@ -373,6 +373,79 @@ class TestTsfix(unittest.TestCase):
         fixed = tsfix.fix_timestamps(raw)
         self.assertEqual(len(fixed) // TS_PACKET_SIZE, len(raw) // TS_PACKET_SIZE)
 
+    def test_natural_33bit_rollover_healthy_stream_unchanged(self):
+        """A healthy stream wrapping naturally past 2^33 must stay byte-identical."""
+        vpid, apid = 0x100, 0x101
+        vstep, astep = 3600, 1920
+        start = PTS_MOD - 4 * vstep
+        packets = []
+        for i in range(10):
+            v_pts = (start + i * vstep) % PTS_MOD
+            v_dts = (v_pts - 3000) % PTS_MOD
+            packets.append(
+                make_pes_packet(
+                    vpid, i & 0x0F, pts=v_pts, dts=v_dts, pcr_base=v_dts, stream_id=0xE0
+                )
+            )
+            a_pts = (start + i * astep) % PTS_MOD
+            packets.append(
+                make_pes_packet(apid, i & 0x0F, pts=a_pts, stream_id=0xC0)
+            )
+        raw = b"".join(packets)
+        self.assertEqual(tsfix.fix_timestamps(raw), raw)
+
+    def test_streaming_fixer_matches_batch_across_arbitrary_chunks(self):
+        vpid, apid = 0x100, 0x101
+        vstep, astep = 3600, 1920
+        packets = []
+        for i in range(8):
+            bump = JUMP_TICKS if i >= 4 else 0
+            packets.append(
+                make_pes_packet(
+                    vpid, i & 0x0F, pts=10_000 + i * vstep + bump,
+                    dts=7_000 + i * vstep + bump, pcr_base=7_000 + i * vstep + bump,
+                    stream_id=0xE0,
+                )
+            )
+            packets.append(
+                make_pes_packet(
+                    apid, i & 0x0F, pts=10_000 + i * astep + bump, stream_id=0xC0
+                )
+            )
+        # Include trailing unaligned bytes to verify flush() preserves them.
+        raw = b"".join(packets) + b"\x11\x22\x33\x44\x55"
+        want = tsfix.fix_timestamps(raw)
+
+        for chunk_sizes in ([1], [7, 13, 187, 189], [500, 3, 19]):
+            with self.subTest(chunk_sizes=chunk_sizes):
+                fixer = tsfix.TsFixer()
+                out = bytearray()
+                pos = 0
+                idx = 0
+                while pos < len(raw):
+                    sz = chunk_sizes[idx % len(chunk_sizes)]
+                    out.extend(fixer.push(raw[pos : pos + sz]))
+                    pos += sz
+                    idx += 1
+                out.extend(fixer.flush())
+                self.assertEqual(bytes(out), want)
+                self.assertEqual(fixer.stats.jumps, 1)
+                self.assertEqual(fixer.stats.continuity_errors, 0)
+
+    def test_continuity_counter_tracking(self):
+        pid = 0x100
+        # Normal: 0, 1, duplicate 1, skip to 4 (error!), 5
+        packets = [
+            make_pes_packet(pid, 0, pts=10_000),
+            make_pes_packet(pid, 1, pts=13_600),
+            make_pes_packet(pid, 1, pts=13_600),
+            make_pes_packet(pid, 4, pts=17_200),
+            make_pes_packet(pid, 5, pts=20_800),
+        ]
+        fixer = tsfix.TsFixer()
+        fixer.push(b"".join(packets))
+        self.assertEqual(fixer.stats.continuity_errors, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

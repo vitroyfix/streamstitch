@@ -6,9 +6,10 @@ from __future__ import annotations
 import argparse
 import sys
 from collections import deque
-from typing import Deque, Dict, Optional
+from typing import Deque, Dict, Optional, Set
 
 TS_PACKET_SIZE = 188
+TS_NULL_PID = 0x1FFF
 PTS_MOD = 1 << 33
 JUMP_THRESHOLD = 45000  # 0.5 s at 90 kHz
 # Recent positive steps kept per PID; typical = median of this window.
@@ -18,18 +19,173 @@ _RECENT_STEPS = 8
 _NO_PTS_DTS_STREAM_IDS = frozenset(
     {0xBC, 0xBE, 0xBF, 0xF0, 0xF1, 0xF2, 0xF8, 0xFF}
 )
-# Only these PES stream IDs drive jump detection (ISO 13818-1 Table 2-22).
-# Other timestamped PES (e.g. 0xBD subtitles, 0xFD) still receive the offset.
+# Only these PES stream IDs (plus PMT-declared AC-3/E-AC-3 on 0xBD) drive jump
+# detection (ISO 13818-1 Table 2-22). Other timestamped PES (e.g. subtitles on
+# 0xBD, metadata on 0xFD) still receive the shared offset.
 _VIDEO_STREAM_ID_MIN, _VIDEO_STREAM_ID_MAX = 0xE0, 0xEF
 _AUDIO_STREAM_ID_MIN, _AUDIO_STREAM_ID_MAX = 0xC0, 0xDF
+_PRIVATE_STREAM_1 = 0xBD
+
+# PMT stream_type and DVB/ATSC descriptor tags for AC-3 / E-AC-3 audio.
+_PMT_STREAM_TYPE_PRIVATE_DATA = 0x06
+_PMT_STREAM_TYPE_AC3 = 0x81
+_PMT_STREAM_TYPE_EAC3 = 0x87
+_DESC_REGISTRATION = 0x05
+_DESC_DVB_AC3 = 0x6A
+_DESC_DVB_EAC3 = 0x7A
+_AC3_REG_IDS = (b"AC-3", b"EAC3")
 
 
-def _detects_jumps(stream_id: int) -> bool:
-    """True for MPEG video (0xE0-0xEF) and audio (0xC0-0xDF) stream IDs."""
-    return (
-        _VIDEO_STREAM_ID_MIN <= stream_id <= _VIDEO_STREAM_ID_MAX
-        or _AUDIO_STREAM_ID_MIN <= stream_id <= _AUDIO_STREAM_ID_MAX
+class TsFixStats:
+    __slots__ = (
+        "packets",
+        "pes_timestamps",
+        "jumps",
+        "final_offset",
+        "pcrs_adjusted",
+        "continuity_errors",
     )
+
+    def __init__(
+        self,
+        packets: int = 0,
+        pes_timestamps: int = 0,
+        jumps: int = 0,
+        final_offset: int = 0,
+        pcrs_adjusted: int = 0,
+        continuity_errors: int = 0,
+    ) -> None:
+        self.packets = packets
+        self.pes_timestamps = pes_timestamps
+        self.jumps = jumps
+        self.final_offset = final_offset
+        self.pcrs_adjusted = pcrs_adjusted
+        self.continuity_errors = continuity_errors
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, TsFixStats):
+            return NotImplemented
+        return (
+            self.packets,
+            self.pes_timestamps,
+            self.jumps,
+            self.final_offset,
+            self.pcrs_adjusted,
+            self.continuity_errors,
+        ) == (
+            other.packets,
+            other.pes_timestamps,
+            other.jumps,
+            other.final_offset,
+            other.pcrs_adjusted,
+            other.continuity_errors,
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"TsFixStats(packets={self.packets}, pes_timestamps={self.pes_timestamps}, "
+            f"jumps={self.jumps}, final_offset={self.final_offset}, "
+            f"pcrs_adjusted={self.pcrs_adjusted}, continuity_errors={self.continuity_errors})"
+        )
+
+
+def _detects_jumps(
+    stream_id: int,
+    pid: int = -1,
+    audio_private_pids: Optional[Set[int]] = None,
+) -> bool:
+    """True for MPEG video (0xE0-0xEF), MPEG audio (0xC0-0xDF), or PMT-declared AC-3/E-AC-3 on 0xBD."""
+    if _VIDEO_STREAM_ID_MIN <= stream_id <= _VIDEO_STREAM_ID_MAX:
+        return True
+    if _AUDIO_STREAM_ID_MIN <= stream_id <= _AUDIO_STREAM_ID_MAX:
+        return True
+    if (
+        stream_id == _PRIVATE_STREAM_1
+        and audio_private_pids is not None
+        and pid in audio_private_pids
+    ):
+        return True
+    return False
+
+
+def _descriptors_indicate_ac3(buf: bytearray, start: int, end: int) -> bool:
+    pos = start
+    while pos + 2 <= end:
+        tag = buf[pos]
+        dlen = buf[pos + 1]
+        if pos + 2 + dlen > end:
+            break
+        if tag in (_DESC_DVB_AC3, _DESC_DVB_EAC3):
+            return True
+        if tag == _DESC_REGISTRATION and dlen >= 4:
+            if bytes(buf[pos + 2 : pos + 6]) in _AC3_REG_IDS:
+                return True
+        pos += 2 + dlen
+    return False
+
+
+def _parse_pat_section(
+    buf: bytearray, payload: int, limit: int, pmt_pids: Set[int]
+) -> None:
+    if payload >= limit:
+        return
+    pointer = buf[payload]
+    sec = payload + 1 + pointer
+    if sec + 3 > limit:
+        return
+    if buf[sec] != 0x00 or (buf[sec + 1] & 0x80) == 0:
+        return
+    sec_len = ((buf[sec + 1] & 0x0F) << 8) | buf[sec + 2]
+    sec_end = sec + 3 + sec_len
+    if sec_len < 9 or sec_end > limit:
+        return
+    body_end = sec_end - 4
+    pos = sec + 8
+    while pos + 4 <= body_end:
+        program_num = (buf[pos] << 8) | buf[pos + 1]
+        prog_pid = ((buf[pos + 2] & 0x1F) << 8) | buf[pos + 3]
+        if program_num != 0:
+            pmt_pids.add(prog_pid)
+        pos += 4
+
+
+def _parse_pmt_section(
+    buf: bytearray, payload: int, limit: int, audio_private_pids: Set[int]
+) -> None:
+    if payload >= limit:
+        return
+    pointer = buf[payload]
+    sec = payload + 1 + pointer
+    if sec + 3 > limit:
+        return
+    if buf[sec] != 0x02 or (buf[sec + 1] & 0x80) == 0:
+        return
+    sec_len = ((buf[sec + 1] & 0x0F) << 8) | buf[sec + 2]
+    sec_end = sec + 3 + sec_len
+    if sec_len < 13 or sec_end > limit:
+        return
+    body_end = sec_end - 4
+    if sec + 12 > body_end:
+        return
+    prog_info_len = ((buf[sec + 10] & 0x0F) << 8) | buf[sec + 11]
+    pos = sec + 12 + prog_info_len
+    while pos + 5 <= body_end:
+        stream_type = buf[pos]
+        elem_pid = ((buf[pos + 1] & 0x1F) << 8) | buf[pos + 2]
+        es_info_len = ((buf[pos + 3] & 0x0F) << 8) | buf[pos + 4]
+        desc_start = pos + 5
+        desc_end = desc_start + es_info_len
+        if desc_end > body_end:
+            break
+        is_ac3 = stream_type in (_PMT_STREAM_TYPE_AC3, _PMT_STREAM_TYPE_EAC3) or (
+            stream_type == _PMT_STREAM_TYPE_PRIVATE_DATA
+            and _descriptors_indicate_ac3(buf, desc_start, desc_end)
+        )
+        if is_ac3:
+            audio_private_pids.add(elem_pid)
+        else:
+            audio_private_pids.discard(elem_pid)
+        pos = desc_end
 
 
 def _read_pts(buf: bytearray, off: int) -> int:
@@ -203,6 +359,149 @@ def _parse_pes_timestamps(
     return pts, dts, pts_off, dts_off, timeline
 
 
+class TsFixer:
+    """Constant-memory streaming MPEG-TS timestamp repairer.
+
+    Accepts arbitrarily sized chunks via ``push()``, buffers at most 187
+    trailing bytes across calls, repairs every complete 188-byte packet in
+    place, tracks PAT/PMT AC-3 audio PIDs and continuity counters, and yields
+    any trailing non-aligned bytes on ``flush()``.
+    """
+
+    def __init__(self) -> None:
+        self._offset = 0
+        self._recent_steps: Dict[int, Deque[int]] = {}
+        self._prev_out: Dict[int, int] = {}
+        self._pmt_pids: Set[int] = set()
+        self._audio_private_pids: Set[int] = set()
+        self._prev_cc: Dict[int, int] = {}
+        self._carry = bytearray()
+        self.stats = TsFixStats()
+
+    def _track_continuity(self, buf: bytearray, base: int, pid: int) -> None:
+        if pid == TS_NULL_PID:
+            return
+        afc = (buf[base + 3] >> 4) & 0x03
+        cc = buf[base + 3] & 0x0F
+        discontinuity = False
+        if afc in (2, 3):
+            adapt_len = buf[base + 4]
+            if adapt_len >= 1 and (buf[base + 5] & 0x80) != 0:
+                discontinuity = True
+        if afc not in (1, 3):
+            if discontinuity:
+                self._prev_cc.pop(pid, None)
+            return
+        prev = self._prev_cc.get(pid)
+        if prev is not None and not discontinuity:
+            if cc != prev and cc != ((prev + 1) & 0x0F):
+                self.stats.continuity_errors += 1
+        self._prev_cc[pid] = cc
+
+    def _process_packet(self, buf: bytearray, base: int) -> None:
+        self.stats.packets += 1
+        if buf[base] != 0x47:
+            return
+
+        pid = ((buf[base + 1] & 0x1F) << 8) | buf[base + 2]
+        pusi = (buf[base + 1] >> 6) & 0x01
+        packet_end = base + TS_PACKET_SIZE
+
+        self._track_continuity(buf, base, pid)
+
+        # Update shared offset from PES timeline before rewriting PCR/PTS/DTS
+        # so a jump packet applies the new offset to PCR and PES together.
+        if pusi:
+            payload = _payload_offset(buf, base)
+            if payload is not None and payload < packet_end:
+                if pid == 0x0000:
+                    _parse_pat_section(buf, payload, packet_end, self._pmt_pids)
+                elif pid in self._pmt_pids:
+                    _parse_pmt_section(
+                        buf, payload, packet_end, self._audio_private_pids
+                    )
+                else:
+                    parsed = _parse_pes_timestamps(buf, payload, packet_end)
+                    if parsed is not None:
+                        pts, dts, pts_off, dts_off, timeline = parsed
+                        self.stats.pes_timestamps += 1
+                        corrected = (timeline - self._offset) % PTS_MOD
+                        if _detects_jumps(
+                            buf[payload + 3], pid, self._audio_private_pids
+                        ):
+                            if pid in self._prev_out:
+                                step = (corrected - self._prev_out[pid]) % PTS_MOD
+                                step_signed = _signed_delta(
+                                    self._prev_out[pid], corrected
+                                )
+                                if _is_jump(step_signed, pid, self._recent_steps):
+                                    typ = _typical_for(pid, self._recent_steps)
+                                    self._offset = (
+                                        self._offset + step - typ
+                                    ) % PTS_MOD
+                                    corrected = (timeline - self._offset) % PTS_MOD
+                                    self.stats.jumps += 1
+                                elif step_signed > 0:
+                                    bucket = self._recent_steps.get(pid)
+                                    if bucket is None:
+                                        bucket = deque(maxlen=_RECENT_STEPS)
+                                        self._recent_steps[pid] = bucket
+                                    bucket.append(step_signed)
+                            self._prev_out[pid] = corrected
+
+                        if pts is not None and pts_off is not None:
+                            pts_prefix = _pts_prefix(buf, pts_off)
+                            _write_pts(
+                                buf,
+                                pts_off,
+                                (pts - self._offset) % PTS_MOD,
+                                pts_prefix,
+                            )
+                        if dts is not None and dts_off is not None:
+                            dts_prefix = _pts_prefix(buf, dts_off)
+                            _write_pts(
+                                buf,
+                                dts_off,
+                                (dts - self._offset) % PTS_MOD,
+                                dts_prefix,
+                            )
+
+        pcr_off = _pcr_offset(buf, base)
+        if pcr_off is not None and pcr_off + 6 <= packet_end:
+            pcr_base = _read_pcr_base(buf, pcr_off)
+            _write_pcr_base(buf, pcr_off, (pcr_base - self._offset) % PTS_MOD)
+            self.stats.pcrs_adjusted += 1
+
+        self.stats.final_offset = self._offset
+
+    def push(self, chunk: bytes | bytearray | memoryview) -> bytes:
+        """Feed an arbitrary byte chunk and return repaired complete packets."""
+        if not chunk:
+            return b""
+        if self._carry:
+            buf = bytearray(self._carry)
+            buf.extend(chunk)
+            self._carry.clear()
+        else:
+            buf = bytearray(chunk)
+
+        complete = len(buf) - (len(buf) % TS_PACKET_SIZE)
+        for base in range(0, complete, TS_PACKET_SIZE):
+            self._process_packet(buf, base)
+
+        if complete < len(buf):
+            self._carry.extend(buf[complete:])
+        return bytes(buf[:complete])
+
+    def flush(self) -> bytes:
+        """Return any buffered trailing (<188 B) bytes untouched and clear carry."""
+        if not self._carry:
+            return b""
+        out = bytes(self._carry)
+        self._carry.clear()
+        return out
+
+
 def fix_timestamps(data: bytes) -> bytes:
     """
     Remove large timestamp jumps from an MPEG-TS byte string.
@@ -212,74 +511,17 @@ def fix_timestamps(data: bytes) -> bytes:
     the last few positive normal steps. A step on PID X is a jump only if
     step > typical[X] + 45000 or step < -45000 (with fallback before samples
     exist); then (unsigned_step - typical) is added to the shared offset.
-    Only video (0xE0-0xEF) and audio (0xC0-0xDF) PES drive jump detection.
-    Subtracts the offset from every PTS, DTS, and PCR base, modulo 2^33.
-    Rewrites bytes in place; packet count is unchanged. PTS/DTS prefix
-    nibbles are preserved.
+    Video (0xE0-0xEF), MPEG audio (0xC0-0xDF), and PMT-declared AC-3/E-AC-3
+    audio (0xBD) PES drive jump detection. Subtracts the offset from every
+    PTS, DTS, and PCR base, modulo 2^33. Rewrites bytes in place; packet
+    count is unchanged. PTS/DTS prefix nibbles are preserved.
     """
     if len(data) < TS_PACKET_SIZE:
         return data
-
-    buf = bytearray(data)
-    n = len(buf) - (len(buf) % TS_PACKET_SIZE)
-
-    offset = 0
-    # Per-PID recent positive normal steps; offset stays shared across PIDs.
-    recent_steps: Dict[int, Deque[int]] = {}
-    # Last *corrected* timeline timestamp per PID (avoids double-counting a
-    # splice that appears on every PID once the shared offset is updated).
-    prev_out: dict[int, int] = {}
-
-    for base in range(0, n, TS_PACKET_SIZE):
-        if buf[base] != 0x47:
-            continue
-
-        pid = ((buf[base + 1] & 0x1F) << 8) | buf[base + 2]
-        pusi = (buf[base + 1] >> 6) & 0x01
-        packet_end = base + TS_PACKET_SIZE
-
-        # Update shared offset from PES timeline before rewriting PCR/PTS/DTS
-        # so a jump packet applies the new offset to PCR and PES together.
-        if pusi:
-            payload = _payload_offset(buf, base)
-            if payload is not None and payload < packet_end:
-                parsed = _parse_pes_timestamps(buf, payload, packet_end)
-                if parsed is not None:
-                    pts, dts, pts_off, dts_off, timeline = parsed
-                    corrected = (timeline - offset) % PTS_MOD
-                    if _detects_jumps(buf[payload + 3]):
-                        if pid in prev_out:
-                            step = (corrected - prev_out[pid]) % PTS_MOD
-                            step_signed = _signed_delta(prev_out[pid], corrected)
-                            if _is_jump(step_signed, pid, recent_steps):
-                                typ = _typical_for(pid, recent_steps)
-                                offset = (offset + step - typ) % PTS_MOD
-                                corrected = (timeline - offset) % PTS_MOD
-                            elif step_signed > 0:
-                                bucket = recent_steps.get(pid)
-                                if bucket is None:
-                                    bucket = deque(maxlen=_RECENT_STEPS)
-                                    recent_steps[pid] = bucket
-                                bucket.append(step_signed)
-                        prev_out[pid] = corrected
-
-                    if pts is not None and pts_off is not None:
-                        pts_prefix = _pts_prefix(buf, pts_off)
-                        _write_pts(
-                            buf, pts_off, (pts - offset) % PTS_MOD, pts_prefix
-                        )
-                    if dts is not None and dts_off is not None:
-                        dts_prefix = _pts_prefix(buf, dts_off)
-                        _write_pts(
-                            buf, dts_off, (dts - offset) % PTS_MOD, dts_prefix
-                        )
-
-        pcr_off = _pcr_offset(buf, base)
-        if pcr_off is not None and pcr_off + 6 <= packet_end:
-            pcr_base = _read_pcr_base(buf, pcr_off)
-            _write_pcr_base(buf, pcr_off, (pcr_base - offset) % PTS_MOD)
-
-    return bytes(buf)
+    fixer = TsFixer()
+    head = fixer.push(data)
+    tail = fixer.flush()
+    return head + tail if tail else head
 
 
 def main(argv: Optional[list[str]] = None) -> int:

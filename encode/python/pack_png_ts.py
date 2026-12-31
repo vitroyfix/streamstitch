@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import math
 import os
 import shutil
@@ -20,6 +21,11 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MAGIC = b"TIKTIKPX"
 HEADER_SIZE = 12  # magic (8) + length (4)
 BPP = 3  # 8-bit RGB
+
+# Default safety limits for untrusted PNG carriers (64 MiB).
+MAX_DECODED_IMAGE_BYTES = 64 * 1024 * 1024
+MAX_CARRIER_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_SEGMENT_BYTES = 64 * 1024 * 1024
 
 
 def _paeth_predictor(a: int, b: int, c: int) -> int:
@@ -137,10 +143,53 @@ def encode_png(
     )
 
 
-def decode_png(data: bytes) -> Tuple[bytes, int, int]:
+def _decompress_zlib_bounded(data: bytes, max_bytes: int) -> bytes:
+    """Inflate a zlib stream while refusing to allocate beyond ``max_bytes``."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    decompressor = zlib.decompressobj()
+    out = decompressor.decompress(data, max_bytes + 1)
+    if len(out) > max_bytes or decompressor.unconsumed_tail:
+        raise ValueError(f"inflated PNG data exceeds limit ({max_bytes} bytes)")
+    tail = decompressor.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError(f"inflated PNG data exceeds limit ({max_bytes} bytes)")
+    if not decompressor.eof:
+        raise ValueError("truncated zlib stream")
+    return out + tail
+
+
+def _decompress_gzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    """Inflate a gzip stream in bounded chunks, stopping if output exceeds ``max_bytes``."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 64 * 1024
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        while True:
+            remaining = (max_bytes + 1) - total
+            piece = gz.read(min(chunk_size, remaining))
+            if not piece:
+                break
+            total += len(piece)
+            if total > max_bytes:
+                raise ValueError(
+                    f"decompressed segment exceeds limit ({max_bytes} bytes)"
+                )
+            chunks.append(piece)
+    return b"".join(chunks)
+
+
+def decode_png(
+    data: bytes,
+    *,
+    max_image_bytes: int = MAX_DECODED_IMAGE_BYTES,
+) -> Tuple[bytes, int, int]:
     """Decode an 8-bit RGB non-interlaced PNG into raw pixels.
 
-    Concatenates all IDAT chunks, zlib-inflates, and unfilters types 0–4.
+    Concatenates all IDAT chunks, zlib-inflates with an upper size bound,
+    and unfilters types 0–4.
     """
     if not data.startswith(PNG_SIGNATURE):
         raise ValueError("missing PNG signature")
@@ -153,6 +202,8 @@ def decode_png(data: bytes) -> Tuple[bytes, int, int]:
         pos += 4
         chunk_type = data[pos : pos + 4]
         pos += 4
+        if pos + length + 4 > len(data):
+            raise ValueError("truncated PNG chunk")
         chunk_data = data[pos : pos + length]
         pos += length
         crc_expected = struct.unpack_from(">I", data, pos)[0]
@@ -168,6 +219,8 @@ def decode_png(data: bytes) -> Tuple[bytes, int, int]:
             width, height, bit_depth, color_type, compression, filtr, interlace = struct.unpack(
                 ">IIBBBBB", chunk_data
             )
+            if width == 0 or height == 0:
+                raise ValueError("PNG width and height must be positive")
             if bit_depth != 8 or color_type != 2 or compression != 0 or filtr != 0 or interlace != 0:
                 raise ValueError(
                     "only 8-bit RGB non-interlaced PNGs with standard filter/compression are supported"
@@ -182,9 +235,14 @@ def decode_png(data: bytes) -> Tuple[bytes, int, int]:
     if not idat:
         raise ValueError("PNG missing IDAT")
 
-    raw = zlib.decompress(bytes(idat))
     stride = width * BPP
     expected = height * (1 + stride)
+    if expected > max_image_bytes:
+        raise ValueError(
+            f"PNG image size {expected} exceeds limit ({max_image_bytes} bytes)"
+        )
+
+    raw = _decompress_zlib_bounded(bytes(idat), expected)
     if len(raw) != expected:
         raise ValueError(f"inflated size {len(raw)} != expected {expected}")
 
@@ -259,17 +317,26 @@ def shared_frame_dimensions(
     return choose_dimensions(max_payload, width, height)
 
 
-def extract_segment_from_pixels(rgb: bytes) -> bytes:
+def extract_segment_from_pixels(
+    rgb: bytes,
+    *,
+    max_payload_bytes: int = MAX_CARRIER_PAYLOAD_BYTES,
+    max_segment_bytes: int = MAX_SEGMENT_BYTES,
+) -> bytes:
     """Pull the gzipped MPEG-TS segment out of RGB frame pixels."""
     if len(rgb) < HEADER_SIZE:
         raise ValueError("frame too small for carrier header")
     if rgb[:8] != MAGIC:
         raise ValueError(f"bad carrier magic: {rgb[:8]!r}")
     length = struct.unpack_from(">I", rgb, 8)[0]
+    if length > max_payload_bytes:
+        raise ValueError(
+            f"declared payload length {length} exceeds limit ({max_payload_bytes} bytes)"
+        )
     end = HEADER_SIZE + length
     if end > len(rgb):
         raise ValueError(f"payload length {length} exceeds frame size {len(rgb)}")
-    return gzip.decompress(rgb[HEADER_SIZE:end])
+    return _decompress_gzip_bounded(rgb[HEADER_SIZE:end], max_segment_bytes)
 
 
 def segment_to_png(
@@ -282,9 +349,19 @@ def segment_to_png(
     return encode_png(pixels, w, h, filter_type=filter_type)
 
 
-def png_to_segment(png_data: bytes) -> bytes:
-    rgb, _, _ = decode_png(png_data)
-    return extract_segment_from_pixels(rgb)
+def png_to_segment(
+    png_data: bytes,
+    *,
+    max_image_bytes: int = MAX_DECODED_IMAGE_BYTES,
+    max_payload_bytes: int = MAX_CARRIER_PAYLOAD_BYTES,
+    max_segment_bytes: int = MAX_SEGMENT_BYTES,
+) -> bytes:
+    rgb, _, _ = decode_png(png_data, max_image_bytes=max_image_bytes)
+    return extract_segment_from_pixels(
+        rgb,
+        max_payload_bytes=max_payload_bytes,
+        max_segment_bytes=max_segment_bytes,
+    )
 
 
 def _require_ffmpeg() -> str:

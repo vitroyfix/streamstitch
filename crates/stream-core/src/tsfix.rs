@@ -8,7 +8,7 @@
 //! timestamped PES and every PCR still gets the offset. PES is rewritten
 //! before PCR in the same packet; PTS/DTS prefix nibbles are preserved.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::pcr;
 use crate::pes::{self, PtsDts};
@@ -20,23 +20,138 @@ use crate::ts::{
 pub const JUMP_THRESHOLD: u64 = 45_000;
 /// Recent positive steps kept per PID; typical = median of this window.
 pub const RECENT_STEPS: usize = 8;
-/// Only these PES stream IDs drive jump detection (ISO 13818-1 Table 2-22).
-/// Other timestamped PES (e.g. 0xBD subtitles, 0xFD) still receive the offset.
+/// MPEG-TS null packet PID (ignored for continuity tracking).
+pub const TS_NULL_PID: u16 = 0x1fff;
+/// Only these PES stream IDs (plus PMT-declared AC-3/E-AC-3 on 0xBD) drive jump
+/// detection (ISO 13818-1 Table 2-22). Other timestamped PES (e.g. subtitles on
+/// 0xBD, metadata on 0xFD) still receive the offset.
 pub const VIDEO_STREAM_IDS: core::ops::RangeInclusive<u8> = 0xe0..=0xef;
 pub const AUDIO_STREAM_IDS: core::ops::RangeInclusive<u8> = 0xc0..=0xdf;
+const PRIVATE_STREAM_1: u8 = 0xbd;
 
-/// True for MPEG video (0xE0-0xEF) and audio (0xC0-0xDF) stream IDs.
-fn detects_jumps(stream_id: u8) -> bool {
-    VIDEO_STREAM_IDS.contains(&stream_id) || AUDIO_STREAM_IDS.contains(&stream_id)
+const PMT_STREAM_TYPE_PRIVATE_DATA: u8 = 0x06;
+const PMT_STREAM_TYPE_AC3: u8 = 0x81;
+const PMT_STREAM_TYPE_EAC3: u8 = 0x87;
+const DESC_REGISTRATION: u8 = 0x05;
+const DESC_DVB_AC3: u8 = 0x6a;
+const DESC_DVB_EAC3: u8 = 0x7a;
+
+/// True for MPEG video (0xE0-0xEF), MPEG audio (0xC0-0xDF), or PMT-declared AC-3/E-AC-3 on 0xBD.
+fn detects_jumps(stream_id: u8, packet_pid: u16, audio_private_pids: &HashSet<u16>) -> bool {
+    VIDEO_STREAM_IDS.contains(&stream_id)
+        || AUDIO_STREAM_IDS.contains(&stream_id)
+        || (stream_id == PRIVATE_STREAM_1 && audio_private_pids.contains(&packet_pid))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn descriptors_indicate_ac3(buf: &[u8], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    while pos + 2 <= end {
+        let tag = buf[pos];
+        let dlen = buf[pos + 1] as usize;
+        if pos + 2 + dlen > end {
+            break;
+        }
+        if tag == DESC_DVB_AC3 || tag == DESC_DVB_EAC3 {
+            return true;
+        }
+        if tag == DESC_REGISTRATION && dlen >= 4 {
+            let reg = &buf[pos + 2..pos + 6];
+            if reg == b"AC-3" || reg == b"EAC3" {
+                return true;
+            }
+        }
+        pos += 2 + dlen;
+    }
+    false
+}
+
+fn parse_pat_section(buf: &[u8], payload_off: usize, limit: usize, pmt_pids: &mut HashSet<u16>) {
+    if payload_off >= limit {
+        return;
+    }
+    let pointer = buf[payload_off] as usize;
+    let sec = payload_off + 1 + pointer;
+    if sec + 3 > limit {
+        return;
+    }
+    if buf[sec] != 0x00 || (buf[sec + 1] & 0x80) == 0 {
+        return;
+    }
+    let sec_len = (((buf[sec + 1] & 0x0f) as usize) << 8) | (buf[sec + 2] as usize);
+    let sec_end = sec + 3 + sec_len;
+    if sec_len < 9 || sec_end > limit {
+        return;
+    }
+    let body_end = sec_end - 4;
+    let mut pos = sec + 8;
+    while pos + 4 <= body_end {
+        let program_num = (u16::from(buf[pos]) << 8) | u16::from(buf[pos + 1]);
+        let prog_pid = ((u16::from(buf[pos + 2] & 0x1f)) << 8) | u16::from(buf[pos + 3]);
+        if program_num != 0 {
+            pmt_pids.insert(prog_pid);
+        }
+        pos += 4;
+    }
+}
+
+fn parse_pmt_section(
+    buf: &[u8],
+    payload_off: usize,
+    limit: usize,
+    audio_private_pids: &mut HashSet<u16>,
+) {
+    if payload_off >= limit {
+        return;
+    }
+    let pointer = buf[payload_off] as usize;
+    let sec = payload_off + 1 + pointer;
+    if sec + 3 > limit {
+        return;
+    }
+    if buf[sec] != 0x02 || (buf[sec + 1] & 0x80) == 0 {
+        return;
+    }
+    let sec_len = (((buf[sec + 1] & 0x0f) as usize) << 8) | (buf[sec + 2] as usize);
+    let sec_end = sec + 3 + sec_len;
+    if sec_len < 13 || sec_end > limit {
+        return;
+    }
+    let body_end = sec_end - 4;
+    if sec + 12 > body_end {
+        return;
+    }
+    let prog_info_len = (((buf[sec + 10] & 0x0f) as usize) << 8) | (buf[sec + 11] as usize);
+    let mut pos = sec + 12 + prog_info_len;
+    while pos + 5 <= body_end {
+        let stream_type = buf[pos];
+        let elem_pid = ((u16::from(buf[pos + 1] & 0x1f)) << 8) | u16::from(buf[pos + 2]);
+        let es_info_len = (((buf[pos + 3] & 0x0f) as usize) << 8) | (buf[pos + 4] as usize);
+        let desc_start = pos + 5;
+        let desc_end = desc_start + es_info_len;
+        if desc_end > body_end {
+            break;
+        }
+        let is_ac3 = stream_type == PMT_STREAM_TYPE_AC3
+            || stream_type == PMT_STREAM_TYPE_EAC3
+            || (stream_type == PMT_STREAM_TYPE_PRIVATE_DATA
+                && descriptors_indicate_ac3(buf, desc_start, desc_end));
+        if is_ac3 {
+            audio_private_pids.insert(elem_pid);
+        } else {
+            audio_private_pids.remove(&elem_pid);
+        }
+        pos = desc_end;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TsFixStats {
     pub packets: usize,
     pub pes_timestamps: usize,
     pub jumps: usize,
     pub final_offset: u64,
     pub pcrs_adjusted: usize,
+    pub continuity_errors: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,87 +247,147 @@ fn push_recent(recent_steps: &mut RecentSteps, pid: u16, step_signed: i64) {
     bucket.push_back(step_signed);
 }
 
-/// Repair timestamp jumps in-place. Trailing non-aligned bytes are left untouched.
-pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
-    if data.len() < TS_PACKET_SIZE {
-        return Ok(TsFixStats {
-            packets: 0,
-            pes_timestamps: 0,
-            jumps: 0,
-            final_offset: 0,
-            pcrs_adjusted: 0,
-        });
+/// Constant-memory streaming MPEG-TS timestamp repairer.
+///
+/// Accepts arbitrarily sized chunks via `push()` / `push_into()`, buffers at
+/// most 187 trailing bytes across calls, tracks PAT/PMT AC-3 audio PIDs and
+/// continuity counters, and yields any trailing non-aligned bytes on `flush()`.
+#[derive(Debug, Clone)]
+pub struct TsFixer {
+    offset: u64,
+    recent_steps: RecentSteps,
+    prev_out: HashMap<u16, u64>,
+    pmt_pids: HashSet<u16>,
+    audio_private_pids: HashSet<u16>,
+    prev_cc: HashMap<u16, u8>,
+    carry: [u8; TS_PACKET_SIZE],
+    carry_len: usize,
+    stats: TsFixStats,
+}
+
+impl Default for TsFixer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TsFixer {
+    pub fn new() -> Self {
+        Self {
+            offset: 0,
+            recent_steps: HashMap::new(),
+            prev_out: HashMap::new(),
+            pmt_pids: HashSet::new(),
+            audio_private_pids: HashSet::new(),
+            prev_cc: HashMap::new(),
+            carry: [0u8; TS_PACKET_SIZE],
+            carry_len: 0,
+            stats: TsFixStats::default(),
+        }
     }
 
-    let n = data.len() - (data.len() % TS_PACKET_SIZE);
-    let mut offset: u64 = 0;
-    let mut recent_steps: RecentSteps = HashMap::new();
-    let mut prev_out: HashMap<u16, u64> = HashMap::new();
+    pub fn stats(&self) -> TsFixStats {
+        self.stats.clone()
+    }
 
-    let mut packets = 0usize;
-    let mut pes_timestamps = 0usize;
-    let mut jumps = 0usize;
-    let mut pcrs_adjusted = 0usize;
+    fn track_continuity(&mut self, packet: &[u8; TS_PACKET_SIZE], packet_pid: u16) {
+        if packet_pid == TS_NULL_PID {
+            return;
+        }
+        let afc = (packet[3] >> 4) & 0x03;
+        let cc = packet[3] & 0x0f;
+        let discontinuity = if afc == 2 || afc == 3 {
+            let adapt_len = packet[4] as usize;
+            adapt_len >= 1 && (packet[5] & 0x80) != 0
+        } else {
+            false
+        };
+        if afc != 1 && afc != 3 {
+            if discontinuity {
+                self.prev_cc.remove(&packet_pid);
+            }
+            return;
+        }
+        if let Some(&prev) = self.prev_cc.get(&packet_pid) {
+            if !discontinuity && cc != prev && cc != ((prev + 1) & 0x0f) {
+                self.stats.continuity_errors += 1;
+            }
+        }
+        self.prev_cc.insert(packet_pid, cc);
+    }
 
-    let mut base = 0usize;
-    while base < n {
-        packets += 1;
-        if data[base] != TS_SYNC {
-            base += TS_PACKET_SIZE;
-            continue;
+    /// Process one 188-byte TS packet in place.
+    pub fn process_packet(&mut self, packet: &mut [u8; TS_PACKET_SIZE]) {
+        self.stats.packets += 1;
+        if packet[0] != TS_SYNC {
+            return;
         }
 
-        let packet_pid = pid(&data[base..base + TS_PACKET_SIZE]);
-        let pusi = (data[base + 1] >> 6) & 0x01 != 0;
-        let packet_end = base + TS_PACKET_SIZE;
+        let packet_pid = pid(packet);
+        let pusi = (packet[1] >> 6) & 0x01 != 0;
+
+        self.track_continuity(packet, packet_pid);
 
         // PES first so a jump updates offset before PCR in the same packet.
         if pusi {
-            if let Some(payload_off) = payload_offset_abs(data, base) {
-                if payload_off < packet_end {
-                    if let Some(parsed) =
-                        parse_pes_timestamps(data, payload_off, packet_end)
+            if let Some(payload_off) = payload_offset_abs(packet, 0) {
+                if payload_off < TS_PACKET_SIZE {
+                    if packet_pid == 0x0000 {
+                        parse_pat_section(packet, payload_off, TS_PACKET_SIZE, &mut self.pmt_pids);
+                    } else if self.pmt_pids.contains(&packet_pid) {
+                        parse_pmt_section(
+                            packet,
+                            payload_off,
+                            TS_PACKET_SIZE,
+                            &mut self.audio_private_pids,
+                        );
+                    } else if let Some(parsed) =
+                        parse_pes_timestamps(packet, payload_off, TS_PACKET_SIZE)
                     {
                         let (pts, dts, pts_off, dts_off, timeline) = parsed;
-                        pes_timestamps += 1;
+                        self.stats.pes_timestamps += 1;
 
-                        if detects_jumps(data[payload_off + 3]) {
-                            let mut corrected = wrap33(timeline.wrapping_sub(offset));
-                            if let Some(&prev) = prev_out.get(&packet_pid) {
+                        if detects_jumps(
+                            packet[payload_off + 3],
+                            packet_pid,
+                            &self.audio_private_pids,
+                        ) {
+                            let mut corrected = wrap33(timeline.wrapping_sub(self.offset));
+                            if let Some(&prev) = self.prev_out.get(&packet_pid) {
                                 let step = wrap33(corrected.wrapping_sub(prev));
                                 let step_signed = signed_delta(prev, corrected);
-                                if is_jump(step_signed, packet_pid, &recent_steps) {
-                                    let typ = typical_for(packet_pid, &recent_steps);
+                                if is_jump(step_signed, packet_pid, &self.recent_steps) {
+                                    let typ = typical_for(packet_pid, &self.recent_steps);
                                     // Match Python: (offset + step - typ) % 2^33
-                                    offset = {
-                                        let v =
-                                            (offset as i128) + (step as i128) - (typ as i128);
+                                    self.offset = {
+                                        let v = (self.offset as i128) + (step as i128)
+                                            - (typ as i128);
                                         let m = PTS_DTS_MOD as i128;
                                         (((v % m) + m) % m) as u64
                                     };
-                                    corrected = wrap33(timeline.wrapping_sub(offset));
-                                    jumps += 1;
+                                    corrected = wrap33(timeline.wrapping_sub(self.offset));
+                                    self.stats.jumps += 1;
                                 } else if step_signed > 0 {
-                                    push_recent(&mut recent_steps, packet_pid, step_signed);
+                                    push_recent(&mut self.recent_steps, packet_pid, step_signed);
                                 }
                             }
-                            prev_out.insert(packet_pid, corrected);
+                            self.prev_out.insert(packet_pid, corrected);
                         }
 
                         if let (Some(pts_v), Some(off)) = (pts, pts_off) {
-                            let prefix = (data[off] >> 4) & 0x0f;
+                            let prefix = (packet[off] >> 4) & 0x0f;
                             pes::encode_timestamp(
                                 prefix,
-                                wrap33(pts_v.wrapping_sub(offset)),
-                                &mut data[off..off + 5],
+                                wrap33(pts_v.wrapping_sub(self.offset)),
+                                &mut packet[off..off + 5],
                             );
                         }
                         if let (Some(dts_v), Some(off)) = (dts, dts_off) {
-                            let prefix = (data[off] >> 4) & 0x0f;
+                            let prefix = (packet[off] >> 4) & 0x0f;
                             pes::encode_timestamp(
                                 prefix,
-                                wrap33(dts_v.wrapping_sub(offset)),
-                                &mut data[off..off + 5],
+                                wrap33(dts_v.wrapping_sub(self.offset)),
+                                &mut packet[off..off + 5],
                             );
                         }
                     }
@@ -220,24 +395,89 @@ pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
             }
         }
 
-        if let Some(pcr_off) = pcr_offset_abs(data, base) {
-            if pcr_off + 6 <= packet_end {
-                let pcr_base = read_pcr_base_at(data, pcr_off);
-                write_pcr_base_at(data, pcr_off, wrap33(pcr_base.wrapping_sub(offset)));
-                pcrs_adjusted += 1;
+        if let Some(pcr_off) = pcr_offset_abs(packet, 0) {
+            if pcr_off + 6 <= TS_PACKET_SIZE {
+                let pcr_base = read_pcr_base_at(packet, pcr_off);
+                write_pcr_base_at(
+                    packet,
+                    pcr_off,
+                    wrap33(pcr_base.wrapping_sub(self.offset)),
+                );
+                self.stats.pcrs_adjusted += 1;
             }
         }
 
-        base += TS_PACKET_SIZE;
+        self.stats.final_offset = self.offset;
     }
 
-    Ok(TsFixStats {
-        packets,
-        pes_timestamps,
-        jumps,
-        final_offset: offset,
-        pcrs_adjusted,
-    })
+    /// Feed an arbitrary byte chunk and append repaired complete packets to `out`.
+    pub fn push_into(&mut self, mut chunk: &[u8], out: &mut Vec<u8>) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.carry_len > 0 {
+            let need = TS_PACKET_SIZE - self.carry_len;
+            if chunk.len() < need {
+                self.carry[self.carry_len..self.carry_len + chunk.len()].copy_from_slice(chunk);
+                self.carry_len += chunk.len();
+                return;
+            }
+            self.carry[self.carry_len..TS_PACKET_SIZE].copy_from_slice(&chunk[..need]);
+            let mut pkt = self.carry;
+            self.carry_len = 0;
+            self.process_packet(&mut pkt);
+            out.extend_from_slice(&pkt);
+            chunk = &chunk[need..];
+        }
+
+        let complete = chunk.len() - (chunk.len() % TS_PACKET_SIZE);
+        let mut off = 0usize;
+        while off < complete {
+            let mut pkt = [0u8; TS_PACKET_SIZE];
+            pkt.copy_from_slice(&chunk[off..off + TS_PACKET_SIZE]);
+            self.process_packet(&mut pkt);
+            out.extend_from_slice(&pkt);
+            off += TS_PACKET_SIZE;
+        }
+
+        let rem = chunk.len() - complete;
+        if rem > 0 {
+            self.carry[..rem].copy_from_slice(&chunk[complete..]);
+            self.carry_len = rem;
+        }
+    }
+
+    /// Feed an arbitrary byte chunk and return repaired complete packets.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let cap = ((self.carry_len + chunk.len()) / TS_PACKET_SIZE) * TS_PACKET_SIZE;
+        let mut out = Vec::with_capacity(cap);
+        self.push_into(chunk, &mut out);
+        out
+    }
+
+    /// Return any buffered trailing (<188 B) bytes untouched and clear carry.
+    pub fn flush(&mut self) -> Vec<u8> {
+        if self.carry_len == 0 {
+            return Vec::new();
+        }
+        let out = self.carry[..self.carry_len].to_vec();
+        self.carry_len = 0;
+        out
+    }
+}
+
+/// Repair timestamp jumps in-place. Trailing non-aligned bytes are left untouched.
+pub fn fix_timestamps(data: &mut [u8]) -> Result<TsFixStats, TsFixError> {
+    if data.len() < TS_PACKET_SIZE {
+        return Ok(TsFixStats::default());
+    }
+
+    let mut fixer = TsFixer::new();
+    for chunk in data.chunks_exact_mut(TS_PACKET_SIZE) {
+        let pkt: &mut [u8; TS_PACKET_SIZE] = chunk.try_into().unwrap();
+        fixer.process_packet(pkt);
+    }
+    Ok(fixer.stats())
 }
 
 fn payload_offset_abs(buf: &[u8], base: usize) -> Option<usize> {
@@ -531,5 +771,129 @@ mod tests {
         assert_eq!(signed_delta(20, 10), -10);
         assert_eq!(signed_delta(0, half), half as i64);
         assert_eq!(signed_delta(0, half + 1), (half as i64) + 1 - (PTS_DTS_MOD as i64));
+    }
+
+    #[test]
+    fn natural_33bit_rollover_healthy_stream_unchanged() {
+        let vpid = 0x100u16;
+        let apid = 0x101u16;
+        let vstep = 3600u64;
+        let astep = 1920u64;
+        let start = PTS_DTS_MOD - 4 * vstep;
+        let mut raw = Vec::new();
+        for i in 0..10u64 {
+            let v_pts = wrap33(start + i * vstep);
+            let v_dts = wrap33(v_pts.wrapping_sub(3000));
+            raw.extend_from_slice(&pes_packet(vpid, 0xe0, v_pts, Some(v_dts)));
+            raw.extend_from_slice(&pcr_packet(vpid, v_dts));
+            let a_pts = wrap33(start + i * astep);
+            raw.extend_from_slice(&pes_packet(apid, 0xc0, a_pts, None));
+        }
+        let mut fixed = raw.clone();
+        let stats = fix_timestamps(&mut fixed).unwrap();
+        assert_eq!(stats.jumps, 0);
+        assert_eq!(stats.final_offset, 0);
+        assert_eq!(fixed, raw);
+    }
+
+    #[test]
+    fn streaming_fixer_matches_batch_across_arbitrary_chunks() {
+        let mut raw = Vec::new();
+        for i in 0..8u64 {
+            let bump = if i >= 4 { 64 * 90_000 } else { 0 };
+            raw.extend_from_slice(&pes_packet(
+                0x100,
+                0xe0,
+                10_000 + i * 3600 + bump,
+                Some(7_000 + i * 3600 + bump),
+            ));
+            raw.extend_from_slice(&pcr_packet(0x100, 7_000 + i * 3600 + bump));
+            raw.extend_from_slice(&pes_packet(0x101, 0xc0, 10_000 + i * 1920 + bump, None));
+        }
+        // Include trailing non-aligned bytes.
+        raw.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+
+        let mut want = raw.clone();
+        let want_stats = fix_timestamps(&mut want).unwrap();
+
+        for sizes in [&[1usize][..], &[7, 13, 187, 189][..], &[500, 3, 19][..]] {
+            let mut fixer = TsFixer::new();
+            let mut out = Vec::new();
+            let mut pos = 0usize;
+            let mut idx = 0usize;
+            while pos < raw.len() {
+                let sz = sizes[idx % sizes.len()];
+                let end = (pos + sz).min(raw.len());
+                out.extend_from_slice(&fixer.push(&raw[pos..end]));
+                pos = end;
+                idx += 1;
+            }
+            out.extend_from_slice(&fixer.flush());
+            assert_eq!(out, want);
+            assert_eq!(fixer.stats(), want_stats);
+        }
+    }
+
+    #[test]
+    fn tracks_continuity_errors() {
+        let mut p0 = pes_packet(0x100, 0xe0, 10_000, None);
+        let mut p1 = pes_packet(0x100, 0xe0, 13_600, None);
+        let mut p1_dup = pes_packet(0x100, 0xe0, 13_600, None);
+        let mut p4 = pes_packet(0x100, 0xe0, 17_200, None);
+        p0[3] = (p0[3] & 0xf0) | 0;
+        p1[3] = (p1[3] & 0xf0) | 1;
+        p1_dup[3] = (p1_dup[3] & 0xf0) | 1;
+        p4[3] = (p4[3] & 0xf0) | 4;
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&p0);
+        buf.extend_from_slice(&p1);
+        buf.extend_from_slice(&p1_dup);
+        buf.extend_from_slice(&p4);
+        let stats = fix_timestamps(&mut buf).unwrap();
+        assert_eq!(stats.continuity_errors, 1);
+    }
+
+    #[test]
+    fn pmt_ac3_audio_on_0xbd_repairs_jump() {
+        let pmt_pid = 0x1000u16;
+        let ac3_pid = 0x101u16;
+
+        // Minimal PAT (PID 0x0000) -> PMT 0x1000
+        let mut pat = [0xffu8; 188];
+        pat[0] = TS_SYNC;
+        pat[1] = 0x40;
+        pat[2] = 0x00;
+        pat[3] = 0x10;
+        pat[4] = 0x00; // pointer_field
+        let pat_sec: [u8; 16] = [
+            0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00, 0, 0, 0, 0,
+        ];
+        pat[5..5 + pat_sec.len()].copy_from_slice(&pat_sec);
+
+        // Minimal PMT (PID 0x1000) declaring ATSC AC-3 (stream_type 0x81) on PID 0x101
+        let mut pmt = [0xffu8; 188];
+        pmt[0] = TS_SYNC;
+        pmt[1] = 0x40 | ((pmt_pid >> 8) as u8);
+        pmt[2] = (pmt_pid & 0xff) as u8;
+        pmt[3] = 0x10;
+        pmt[4] = 0x00; // pointer_field
+        let pmt_sec: [u8; 21] = [
+            0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x81, 0xe1,
+            0x01, 0xf0, 0x00, 0, 0, 0, 0,
+        ];
+        pmt[5..5 + pmt_sec.len()].copy_from_slice(&pmt_sec);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&pat);
+        buf.extend_from_slice(&pmt);
+        for i in 0..6u64 {
+            let ts = 90_000 + i * 2880 + if i >= 3 { 54_000 } else { 0 };
+            buf.extend_from_slice(&pes_packet(ac3_pid, 0xbd, ts, None));
+        }
+
+        let stats = fix_timestamps(&mut buf).unwrap();
+        assert_eq!(stats.jumps, 1);
+        assert_eq!(stats.final_offset, 54_000);
     }
 }

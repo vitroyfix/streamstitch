@@ -194,6 +194,130 @@ def build_sparse_track_stream(jump_ticks: int = 0) -> bytes:
     return b"".join(packets)
 
 
+def build_rollover_healthy_stream() -> bytes:
+    """Healthy video (0xE0) + audio (0xC0) + PCR naturally crossing 2^33."""
+    vpid, apid = 0x100, 0x101
+    vstep, astep = 3600, 1920
+    # Start 5 frames before 2^33 so both video, audio, and PCR cross 0.
+    start = PTS_MOD - 5 * vstep
+    packets: list[bytes] = []
+    v_cc = a_cc = 0
+    for i in range(12):
+        v_pts = (start + i * vstep) % PTS_MOD
+        v_dts = (v_pts - 3000) % PTS_MOD
+        packets.append(
+            make_pes_packet(
+                vpid, v_cc, pts=v_pts, dts=v_dts, pcr_base=v_dts, stream_id=0xE0
+            )
+        )
+        v_cc = (v_cc + 1) & 0x0F
+        a_pts = (start + i * astep) % PTS_MOD
+        packets.append(
+            make_pes_packet(apid, a_cc, pts=a_pts, stream_id=0xC0)
+        )
+        a_cc = (a_cc + 1) & 0x0F
+    return b"".join(packets)
+
+
+def _make_psi_packet(pid: int, continuity: int, section: bytes) -> bytes:
+    """Wrap a single-packet PSI section (PAT or PMT) with pointer_field=0."""
+    pkt = bytearray([0xFF] * TS_PACKET_SIZE)
+    pkt[0] = 0x47
+    pkt[1] = 0x40 | ((pid >> 8) & 0x1F)
+    pkt[2] = pid & 0xFF
+    pkt[3] = 0x10 | (continuity & 0x0F)
+    pkt[4] = 0x00  # pointer_field
+    pkt[5 : 5 + len(section)] = section
+    return bytes(pkt)
+
+
+def _make_pat_packet(pmt_pid: int, continuity: int = 0) -> bytes:
+    body = bytes(
+        [
+            0x00, 0x01,  # transport_stream_id
+            0xC1,        # version 0, current_next=1
+            0x00, 0x00,  # section_number, last_section_number
+            0x00, 0x01,  # program_number = 1
+            0xE0 | ((pmt_pid >> 8) & 0x1F),
+            pmt_pid & 0xFF,
+        ]
+    )
+    sec_len = len(body) + 4  # include dummy 4-byte CRC
+    section = bytes([0x00, 0xB0 | ((sec_len >> 8) & 0x0F), sec_len & 0xFF]) + body + b"\x00\x00\x00\x00"
+    return _make_psi_packet(0x0000, continuity, section)
+
+
+def _make_pmt_packet(
+    pmt_pid: int,
+    streams: list[tuple[int, int, bytes]],
+    *,
+    pcr_pid: int = 0x101,
+    continuity: int = 0,
+) -> bytes:
+    es_bytes = bytearray()
+    for stream_type, elem_pid, descriptors in streams:
+        es_bytes.append(stream_type)
+        es_bytes.append(0xE0 | ((elem_pid >> 8) & 0x1F))
+        es_bytes.append(elem_pid & 0xFF)
+        es_bytes.append(0xF0 | ((len(descriptors) >> 8) & 0x0F))
+        es_bytes.append(len(descriptors) & 0xFF)
+        es_bytes.extend(descriptors)
+    body = (
+        bytes(
+            [
+                0x00, 0x01,  # program_number = 1
+                0xC1,        # version 0, current_next=1
+                0x00, 0x00,  # section_number, last_section_number
+                0xE0 | ((pcr_pid >> 8) & 0x1F),
+                pcr_pid & 0xFF,
+                0xF0, 0x00,  # program_info_length = 0
+            ]
+        )
+        + bytes(es_bytes)
+    )
+    sec_len = len(body) + 4
+    section = bytes([0x02, 0xB0 | ((sec_len >> 8) & 0x0F), sec_len & 0xFF]) + body + b"\x00\x00\x00\x00"
+    return _make_psi_packet(pmt_pid, continuity, section)
+
+
+AC3_AUDIO_PID = 0x101
+AC3_SUB_PID = 0x200
+
+
+def build_ac3_pmt_jump_stream(jump_ticks: int = JUMP_0P6S) -> bytes:
+    """Audio-only DVB AC-3 (0xBD declared via PMT 0x06 + 0x6A) + DVB subtitle (0xBD + 0x59)."""
+    pmt_pid = 0x1000
+    step = 2880  # 32 ms AC-3 frame at 90 kHz
+    packets: list[bytes] = [
+        _make_pat_packet(pmt_pid),
+        _make_pmt_packet(
+            pmt_pid,
+            [
+                (0x06, AC3_AUDIO_PID, bytes([0x6A, 0x01, 0x00])),  # DVB AC-3 descriptor
+                (0x06, AC3_SUB_PID, bytes([0x59, 0x00])),          # DVB subtitling descriptor
+            ],
+            pcr_pid=AC3_AUDIO_PID,
+        ),
+    ]
+    base_ts = 90_000
+    sub_cc = 0
+    for i in range(10):
+        ts = base_ts + i * step
+        if i >= 5:
+            ts += jump_ticks
+        packets.append(
+            make_pes_packet(
+                AC3_AUDIO_PID, i & 0x0F, pts=ts, pcr_base=ts, stream_id=0xBD
+            )
+        )
+        if i in (0, 7):
+            packets.append(
+                make_pes_packet(AC3_SUB_PID, sub_cc & 0x0F, pts=ts, stream_id=0xBD)
+            )
+            sub_cc += 1
+    return b"".join(packets)
+
+
 def build_carrier_segment(n_packets: int = 8, seed: int = 42) -> bytes:
     """Deterministic fake TS payload (sync + patterned body) for PNG packing."""
     out = bytearray()
@@ -226,6 +350,8 @@ def write_cross_fixtures(out_dir: Path) -> dict:
     fixed_0p6 = tsfix.fix_timestamps(jump_0p6)
     sparse_healthy = build_sparse_track_stream()
     sparse_jump = build_sparse_track_stream(JUMP_0P6S)
+    rollover_healthy = build_rollover_healthy_stream()
+    ac3_pmt_jump = build_ac3_pmt_jump_stream()
 
     segment = build_carrier_segment()
     png0 = pack.segment_to_png(segment, filter_type=0)
@@ -240,6 +366,10 @@ def write_cross_fixtures(out_dir: Path) -> dict:
         "ts_sparse_healthy.python.ts": tsfix.fix_timestamps(sparse_healthy),
         "ts_sparse_jump.in.ts": sparse_jump,
         "ts_sparse_jump.python.ts": tsfix.fix_timestamps(sparse_jump),
+        "ts_rollover_healthy.in.ts": rollover_healthy,
+        "ts_rollover_healthy.python.ts": tsfix.fix_timestamps(rollover_healthy),
+        "ts_ac3_pmt_jump.in.ts": ac3_pmt_jump,
+        "ts_ac3_pmt_jump.python.ts": tsfix.fix_timestamps(ac3_pmt_jump),
         "carrier_segment.ts": segment,
         "carrier_filter0.png": png0,
         "carrier_filter4.png": png4,
@@ -255,6 +385,10 @@ def write_cross_fixtures(out_dir: Path) -> dict:
             "ts_sparse_jump.in.ts": (
                 f"one forward jump of {JUMP_0P6S} ticks at {SPARSE_SPLICE_S} s on all PIDs"
             ),
+            "ts_rollover_healthy.in.ts": "none: healthy video + audio + PCR crossing 2^33",
+            "ts_ac3_pmt_jump.in.ts": (
+                f"audio-only DVB AC-3 (0xBD via PMT) with {JUMP_0P6S}-tick jump + subtitle PID"
+            ),
             "carrier_*.png": "PNG carrier frames embedding carrier_segment.ts",
         },
         "python_reference": {
@@ -262,6 +396,8 @@ def write_cross_fixtures(out_dir: Path) -> dict:
             "ts_jump_0p6s.python.ts": "fix_timestamps(ts_jump_0p6s.in.ts)",
             "ts_sparse_healthy.python.ts": "fix_timestamps(ts_sparse_healthy.in.ts)",
             "ts_sparse_jump.python.ts": "fix_timestamps(ts_sparse_jump.in.ts)",
+            "ts_rollover_healthy.python.ts": "fix_timestamps(ts_rollover_healthy.in.ts)",
+            "ts_ac3_pmt_jump.python.ts": "fix_timestamps(ts_ac3_pmt_jump.in.ts)",
             "carrier_filter0.png": "segment_to_png(carrier_segment.ts, filter_type=0)",
             "carrier_filter4.png": "segment_to_png(carrier_segment.ts, filter_type=4)",
         },

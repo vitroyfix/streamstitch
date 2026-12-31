@@ -12,6 +12,7 @@ import {
   PNG_SIGNATURE,
   PTS_MOD,
   TS_PACKET_SIZE,
+  TsFixer,
   crc32,
   decodePng,
   extractSegmentFromPixels,
@@ -409,6 +410,39 @@ describe("PNG carrier decoder", () => {
     rgb.set(new TextEncoder().encode("BADMAGIC"), 0);
     await assert.rejects(() => extractSegmentFromPixels(rgb), /bad carrier magic/);
   });
+
+  it("caps inflated segment size, payload length, and image dimensions", async () => {
+    // 128 KiB of zeros compresses tiny in gzip; must trip maxSegmentBytes.
+    const bomb = new Uint8Array(128 * 1024);
+    const { png } = await buildCarrierPng(bomb, 0);
+    await assert.rejects(
+      () => pngToSegment(png, { maxSegmentBytes: 4096 }),
+      /exceeds limit/,
+    );
+    await assert.rejects(
+      () => pngToSegment(png, { maxPayloadBytes: 16 }),
+      /declared payload length/,
+    );
+    await assert.rejects(
+      () => decodePng(png, { maxImageBytes: 32 }),
+      /PNG image size/,
+    );
+  });
+
+  it("rejects zero PNG dimensions", async () => {
+    const ihdr = new Uint8Array(13);
+    writeU32BE(ihdr, 0, 0);
+    writeU32BE(ihdr, 4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 2;
+    const bad = concat([
+      PNG_SIGNATURE,
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", Uint8Array.of(0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01)),
+      pngChunk("IEND", new Uint8Array(0)),
+    ]);
+    await assert.rejects(() => decodePng(bad), /positive/);
+  });
 });
 
 describe("fixTimestamps (tsfix)", () => {
@@ -705,6 +739,103 @@ describe("fixTimestamps (tsfix)", () => {
       assert.ok(delta <= JUMP_THRESHOLD, `delta=${delta}`);
       assert.equal(delta, step);
     }
+  });
+
+  it("leaves a healthy stream crossing 2^33 rollover byte-identical", () => {
+    const vpid = 0x100;
+    const apid = 0x101;
+    const vstep = 3600;
+    const astep = 1920;
+    const start = PTS_MOD - 4 * vstep;
+    const packets: Uint8Array[] = [];
+    for (let i = 0; i < 10; i++) {
+      const vPts = mod33(start + i * vstep);
+      const vDts = mod33(vPts - 3000);
+      packets.push(
+        makePesPacket({
+          pid: vpid,
+          continuity: i & 0x0f,
+          pts: vPts,
+          dts: vDts,
+          pcrBase: vDts,
+          streamId: 0xe0,
+        }),
+      );
+      const aPts = mod33(start + i * astep);
+      packets.push(
+        makePesPacket({
+          pid: apid,
+          continuity: i & 0x0f,
+          pts: aPts,
+          streamId: 0xc0,
+        }),
+      );
+    }
+    const raw = concat(packets);
+    assert.deepEqual(fixTimestamps(raw), raw);
+  });
+
+  it("streaming TsFixer matches batch fixTimestamps across arbitrary chunks", () => {
+    const vpid = 0x100;
+    const apid = 0x101;
+    const vstep = 3600;
+    const astep = 1920;
+    const packets: Uint8Array[] = [];
+    for (let i = 0; i < 8; i++) {
+      const bump = i >= 4 ? JUMP_TICKS : 0;
+      packets.push(
+        makePesPacket({
+          pid: vpid,
+          continuity: i & 0x0f,
+          pts: 10_000 + i * vstep + bump,
+          dts: 7_000 + i * vstep + bump,
+          pcrBase: 7_000 + i * vstep + bump,
+          streamId: 0xe0,
+        }),
+      );
+      packets.push(
+        makePesPacket({
+          pid: apid,
+          continuity: i & 0x0f,
+          pts: 10_000 + i * astep + bump,
+          streamId: 0xc0,
+        }),
+      );
+    }
+    const raw = concat([...packets, Uint8Array.of(0xaa, 0xbb, 0xcc, 0xdd)]);
+    const want = fixTimestamps(raw);
+
+    for (const sizes of [[1], [7, 13, 187, 189], [500, 3, 19]]) {
+      const fixer = new TsFixer();
+      const parts: Uint8Array[] = [];
+      let pos = 0;
+      let idx = 0;
+      while (pos < raw.length) {
+        const sz = sizes[idx % sizes.length]!;
+        parts.push(fixer.push(raw.subarray(pos, pos + sz)));
+        pos += sz;
+        idx += 1;
+      }
+      parts.push(fixer.flush());
+      assert.deepEqual(concat(parts), want);
+      const stats = fixer.getStats();
+      assert.equal(stats.jumps, 1);
+      assert.equal(stats.continuityErrors, 0);
+    }
+  });
+
+  it("tracks continuity counter errors while ignoring duplicates", () => {
+    const pid = 0x100;
+    const raw = concat([
+      makePesPacket({ pid, continuity: 0, pts: 10_000 }),
+      makePesPacket({ pid, continuity: 1, pts: 13_600 }),
+      makePesPacket({ pid, continuity: 1, pts: 13_600 }), // allowed duplicate
+      makePesPacket({ pid, continuity: 4, pts: 17_200 }), // jump 1 -> 4
+      makePesPacket({ pid, continuity: 5, pts: 20_800 }),
+    ]);
+    const fixer = new TsFixer();
+    fixer.push(raw);
+    assert.equal(fixer.getStats().continuityErrors, 1);
   });
 });
 

@@ -6,6 +6,9 @@
 
 use crate::crc32::crc32;
 
+/// Default upper bound on inflated output for untrusted compressed streams (64 MiB).
+pub const DEFAULT_MAX_INFLATE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodecError {
     Truncated,
@@ -13,6 +16,7 @@ pub enum CodecError {
     BadChecksum,
     Unsupported,
     Inflate,
+    OutputLimit,
 }
 
 impl core::fmt::Display for CodecError {
@@ -23,6 +27,7 @@ impl core::fmt::Display for CodecError {
             CodecError::BadChecksum => write!(f, "checksum mismatch"),
             CodecError::Unsupported => write!(f, "unsupported compression feature"),
             CodecError::Inflate => write!(f, "inflate failed"),
+            CodecError::OutputLimit => write!(f, "inflated output exceeds size limit"),
         }
     }
 }
@@ -75,7 +80,20 @@ pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn zlib_decompress(src: &[u8]) -> Result<Vec<u8>, CodecError> {
-    miniz_oxide::inflate::decompress_to_vec_zlib(src).map_err(|_| CodecError::Inflate)
+    zlib_decompress_with_limit(src, DEFAULT_MAX_INFLATE_BYTES)
+}
+
+pub fn zlib_decompress_with_limit(src: &[u8], max_size: usize) -> Result<Vec<u8>, CodecError> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(src, max_size).map_err(|e| {
+        if matches!(
+            e.status,
+            miniz_oxide::inflate::TINFLStatus::HasMoreOutput
+        ) {
+            CodecError::OutputLimit
+        } else {
+            CodecError::Inflate
+        }
+    })
 }
 
 /// gzip wrapper around stored deflate (mtime=0, OS=255).
@@ -89,6 +107,10 @@ pub fn gzip_compress(data: &[u8]) -> Vec<u8> {
 }
 
 pub fn gzip_decompress(src: &[u8]) -> Result<Vec<u8>, CodecError> {
+    gzip_decompress_with_limit(src, DEFAULT_MAX_INFLATE_BYTES)
+}
+
+pub fn gzip_decompress_with_limit(src: &[u8], max_size: usize) -> Result<Vec<u8>, CodecError> {
     if src.len() < 18 {
         return Err(CodecError::Truncated);
     }
@@ -102,29 +124,38 @@ pub fn gzip_decompress(src: &[u8]) -> Result<Vec<u8>, CodecError> {
             return Err(CodecError::Truncated);
         }
         let xlen = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
-        i += 2 + xlen;
+        i = i.checked_add(2).and_then(|v| v.checked_add(xlen)).ok_or(CodecError::Truncated)?;
     }
     if flg & 0x08 != 0 {
         while i < src.len() && src[i] != 0 {
             i += 1;
         }
-        i += 1;
+        i = i.checked_add(1).ok_or(CodecError::Truncated)?;
     }
     if flg & 0x10 != 0 {
         while i < src.len() && src[i] != 0 {
             i += 1;
         }
-        i += 1;
+        i = i.checked_add(1).ok_or(CodecError::Truncated)?;
     }
     if flg & 0x02 != 0 {
-        i += 2;
+        i = i.checked_add(2).ok_or(CodecError::Truncated)?;
     }
-    if i + 8 > src.len() {
+    if i.checked_add(8).is_none_or(|end| end > src.len()) {
         return Err(CodecError::Truncated);
     }
     let deflate_end = src.len() - 8;
-    let out = miniz_oxide::inflate::decompress_to_vec(&src[i..deflate_end])
-        .map_err(|_| CodecError::Inflate)?;
+    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(&src[i..deflate_end], max_size)
+        .map_err(|e| {
+            if matches!(
+                e.status,
+                miniz_oxide::inflate::TINFLStatus::HasMoreOutput
+            ) {
+                CodecError::OutputLimit
+            } else {
+                CodecError::Inflate
+            }
+        })?;
     let expect_crc = u32::from_le_bytes([
         src[deflate_end],
         src[deflate_end + 1],

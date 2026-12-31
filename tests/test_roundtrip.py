@@ -61,6 +61,32 @@ class TestPngEncodeDecode(unittest.TestCase):
                     pack_png_ts.decode_png(png_b)[0],
                 )
 
+    def test_unpack_rejects_decompression_bomb_and_payload_limits(self) -> None:
+        # 128 KiB of zeros compresses to ~160 bytes in gzip, fitting in a tiny PNG.
+        bomb_segment = b"\x00" * (128 * 1024)
+        png = pack_png_ts.segment_to_png(bomb_segment)
+        with self.assertRaisesRegex(ValueError, "decompressed segment exceeds limit"):
+            pack_png_ts.png_to_segment(png, max_segment_bytes=4096)
+
+        with self.assertRaisesRegex(ValueError, "declared payload length"):
+            pack_png_ts.png_to_segment(png, max_payload_bytes=16)
+
+        with self.assertRaisesRegex(ValueError, "PNG image size"):
+            pack_png_ts.decode_png(png, max_image_bytes=32)
+
+    def test_decode_png_rejects_zero_dimensions(self) -> None:
+        import struct
+
+        ihdr = struct.pack(">IIBBBBB", 0, 4, 8, 2, 0, 0, 0)
+        bad = (
+            pack_png_ts.PNG_SIGNATURE
+            + pack_png_ts._png_chunk(b"IHDR", ihdr)
+            + pack_png_ts._png_chunk(b"IDAT", b"\x78\x9c\x03\x00\x00\x00\x00\x01")
+            + pack_png_ts._png_chunk(b"IEND", b"")
+        )
+        with self.assertRaisesRegex(ValueError, "width and height must be positive"):
+            pack_png_ts.decode_png(bad)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not available")
 class TestMp4Roundtrip(unittest.TestCase):

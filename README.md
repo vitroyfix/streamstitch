@@ -44,9 +44,9 @@ A **PNG carrier** is an MP4 whose video frames are PNGs that hold MPEG-TS segmen
 
 Package `@streamstitch/stream-utils` (Node 22.6+, no runtime dependencies) exports:
 
-- `fixTimestamps` — MPEG-TS jump repair (Python-compatible)
-- `decodePng` — 8-bit RGB PNG decode (IDAT concat, inflate, filters 0–4)
-- `pngToSegment` / `extractSegmentFromPixels` — PNG carrier → MPEG-TS segment
+- `fixTimestamps` / `TsFixer` — MPEG-TS jump repair (batch and constant-memory streaming, Python-compatible)
+- `decodePng` — 8-bit RGB PNG decode (IDAT concat, bounded inflate, filters 0–4)
+- `pngToSegment` / `extractSegmentFromPixels` — PNG carrier → MPEG-TS segment (with payload and inflated-size caps)
 
 ### Rust
 
@@ -194,7 +194,7 @@ MPEG-TS timestamps are 33-bit values at 90 kHz. MP4 stores a duration for every 
 
 A signed step on PID X is a jump only if it is **greater than `typical[X] + 45000`** (0.5 s above that PID’s own cadence) or **less than `-45000`** (large backward). On a cold start—no samples on any PID—only a large backward step counts as a jump; the first forward step establishes typical. When a jump is detected, `(unsigned_step − typical)` is added to the shared offset. The offset is then subtracted from every **PTS**, **DTS**, and **PCR base**, wrapping modulo **2³³**. PES timestamps in a packet are rewritten before PCR so both see the updated offset; packet count is unchanged and PTS/DTS prefix nibbles are preserved.
 
-Only PES with a video (`0xE0`–`0xEF`) or audio (`0xC0`–`0xDF`) stream id take part in jump detection and update typical steps. Other timestamped PES, such as subtitles or metadata on `0xBD` or `0xFD`, never move the offset, but they still have it subtracted, so they stay aligned with the audio and video across a splice.
+Only PES with a video (`0xE0`–`0xEF`), MPEG audio (`0xC0`–`0xDF`), or PMT-declared AC-3/E-AC-3 (`0xBD`) stream id take part in jump detection and update typical steps. Other timestamped PES, such as subtitles or metadata on `0xBD` or `0xFD`, never move the offset, but they still have it subtracted, so they stay aligned with the audio and video across a splice. Both batch (`fix_timestamps` / `fixTimestamps`) and constant-memory streaming (`TsFixer`, buffering at most 187 bytes across chunks) entrypoints share the exact same packet state machine and track per-PID continuity-counter discontinuities.
 
 A fixed absolute 45000-tick threshold is wrong for real HLS audio: streams such as Apple’s public bipbop test carry about 0.5 s of AAC per PES, so normal audio steps sit near 45000 ticks and would be misread as jumps. That would shift audio against video even on undamaged segments; comparing against each PID’s own typical (plus 45000) keeps those cadences intact while still catching true splices.
 
@@ -278,8 +278,7 @@ notes/              debugging log and format notes
 - The PNG carrier has no encryption or authentication. PNG chunk CRCs and the gzip CRC-32 catch accidental corruption, but nothing protects against deliberate tampering.
 - `crates/stream-wasm` compiles natively, but the wasm32 build has not been verified.
 - `fix_video.py` and `pack_png_ts.py pack` / `unpack` call `ffmpeg`, so it must be on `PATH`.
-- Audio carried on stream id 0xBD (AC-3/E-AC-3) does not detect jumps, so an audio-only stream of that kind is not repaired.
-- PNG carrier unpack does not limit decompressed size or declared payload length, so a crafted carrier can force very large allocations.
+- Audio carried on stream id `0xBD` (AC-3/E-AC-3) requires a single-packet PAT/PMT declaring it (ATSC `0x81`/`0x87` or DVB `0x06` with AC-3/E-AC-3 descriptors); a raw `0xBD` stream without PAT/PMT is treated as non-media.
 
 ## Roadmap
 
@@ -310,10 +309,11 @@ Each item is ticked only once it runs and its tests pass.
 - [x] `.github/workflows/ci.yml`: CI for all three languages
 
 **Hardening**
-- [x] tsfix: only video/audio stream ids detect jumps; every PID carrying PTS/DTS still receives the shared offset
-- [ ] PNG carrier unpack: cap inflated size and declared payload length in Python, TypeScript and Rust
-- [ ] Rust PNG decoder: checked arithmetic on header-derived sizes; validate compression and filter bytes
-- [ ] Test: natural 33-bit rollover on a healthy stream, in all three languages
+- [x] tsfix: only video/audio stream ids (plus PMT-declared AC-3/E-AC-3 on `0xBD`) detect jumps; every PID carrying PTS/DTS still receives the shared offset
+- [x] PNG carrier unpack: cap inflated size and declared payload length in Python, TypeScript and Rust
+- [x] Rust PNG decoder: checked arithmetic on header-derived sizes; validate compression and filter bytes
+- [x] Test: natural 33-bit rollover on a healthy stream, in all three languages
+- [x] Streaming `TsFixer` state machine + continuity-counter tracking in Python, TypeScript and Rust
 
 ## Contributing
 

@@ -292,6 +292,34 @@ class TestSparseTrack(unittest.TestCase):
                 with self.subTest(stem=stem, lang=lang):
                     self.assertEqual(out, outs["python"], f"{lang} diverged from Python")
 
+    def test_natural_33bit_rollover_healthy_unchanged_all_languages(self) -> None:
+        src = (self.fx / "ts_rollover_healthy.in.ts").read_bytes()
+        for lang, out in self._outputs("ts_rollover_healthy").items():
+            with self.subTest(lang=lang):
+                self.assertEqual(
+                    out, src, f"{lang} altered a healthy stream across 2^33 rollover"
+                )
+
+    def test_ac3_pmt_audio_jump_repaired_byte_identical_all_languages(self) -> None:
+        from make_cross_fixtures import AC3_AUDIO_PID, AC3_SUB_PID, JUMP_0P6S
+
+        src_bytes = (self.fx / "ts_ac3_pmt_jump.in.ts").read_bytes()
+        src_tl = _pes_timelines(src_bytes)
+        outs = self._outputs("ts_ac3_pmt_jump")
+        for lang, out in outs.items():
+            with self.subTest(lang=lang):
+                self.assertEqual(
+                    out, outs["python"], f"{lang} diverged from Python on AC-3 PMT fixture"
+                )
+                got = _pes_timelines(out)
+                audio = got[AC3_AUDIO_PID]
+                steps = {(b - a) % PTS_MOD for a, b in zip(audio, audio[1:])}
+                self.assertEqual(steps, {2880}, f"{lang}: AC-3 audio gap not closed")
+                subs_in = src_tl[AC3_SUB_PID]
+                subs_out = got[AC3_SUB_PID]
+                self.assertEqual(subs_out[0], subs_in[0])
+                self.assertEqual((subs_in[1] - subs_out[1]) % PTS_MOD, JUMP_0P6S)
+
 
 if __name__ == "__main__":
     unittest.main()

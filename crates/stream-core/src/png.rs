@@ -1,18 +1,51 @@
 //! PNG encode/decode (8-bit RGB, non-interlaced) and the TIKTIKPX carrier.
 
-use crate::deflate::{gzip_compress, gzip_decompress, zlib_compress, zlib_decompress, CodecError};
+use crate::deflate::{
+    gzip_compress, gzip_decompress_with_limit, zlib_compress, zlib_decompress_with_limit,
+    CodecError,
+};
 
 pub const CARRIER_MAGIC: &[u8; 8] = b"TIKTIKPX";
 const PNG_SIGNATURE: &[u8; 8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// Default safety limits for untrusted PNG carriers (64 MiB).
+pub const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CARRIER_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    pub max_image_bytes: usize,
+    pub max_payload_bytes: usize,
+    pub max_segment_bytes: usize,
+}
+
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: MAX_DECODED_IMAGE_BYTES,
+            max_payload_bytes: MAX_CARRIER_PAYLOAD_BYTES,
+            max_segment_bytes: MAX_SEGMENT_BYTES,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PngError {
     BadSignature,
     Truncated,
     BadChunk,
+    InvalidDimensions,
+    SizeOverflow,
+    LimitExceeded {
+        actual: usize,
+        limit: usize,
+    },
     Unsupported {
         bit_depth: u8,
         color_type: u8,
+        compression: u8,
+        filter: u8,
         interlace: u8,
     },
     Inflate(CodecError),
@@ -27,13 +60,20 @@ impl core::fmt::Display for PngError {
             PngError::BadSignature => write!(f, "bad PNG signature"),
             PngError::Truncated => write!(f, "truncated PNG"),
             PngError::BadChunk => write!(f, "bad PNG chunk"),
+            PngError::InvalidDimensions => write!(f, "PNG width and height must be positive"),
+            PngError::SizeOverflow => write!(f, "PNG header size calculation overflowed"),
+            PngError::LimitExceeded { actual, limit } => {
+                write!(f, "size {actual} exceeds limit ({limit} bytes)")
+            }
             PngError::Unsupported {
                 bit_depth,
                 color_type,
+                compression,
+                filter,
                 interlace,
             } => write!(
                 f,
-                "unsupported PNG (bit_depth={bit_depth}, color_type={color_type}, interlace={interlace})"
+                "unsupported PNG (bit_depth={bit_depth}, color_type={color_type}, compression={compression}, filter={filter}, interlace={interlace})"
             ),
             PngError::Inflate(e) => write!(f, "PNG inflate: {e}"),
             PngError::BadFilter(t) => write!(f, "bad PNG filter type {t}"),
@@ -92,14 +132,23 @@ pub fn unfilter_scanlines(
     bpp: usize,
     filtered: &[u8],
 ) -> Result<Vec<u8>, PngError> {
-    let row_stride = width * bpp;
-    let expected = height * (1 + row_stride);
-    if filtered.len() < expected {
+    if width == 0 || height == 0 {
+        return Err(PngError::InvalidDimensions);
+    }
+    let row_stride = width.checked_mul(bpp).ok_or(PngError::SizeOverflow)?;
+    let scanline_len = row_stride.checked_add(1).ok_or(PngError::SizeOverflow)?;
+    let expected = height
+        .checked_mul(scanline_len)
+        .ok_or(PngError::SizeOverflow)?;
+    let pixel_bytes = height
+        .checked_mul(row_stride)
+        .ok_or(PngError::SizeOverflow)?;
+    if filtered.len() != expected {
         return Err(PngError::Truncated);
     }
-    let mut out = vec![0u8; height * row_stride];
+    let mut out = vec![0u8; pixel_bytes];
     for y in 0..height {
-        let src_row = &filtered[y * (1 + row_stride)..(y + 1) * (1 + row_stride)];
+        let src_row = &filtered[y * scanline_len..(y + 1) * scanline_len];
         let filter = src_row[0];
         let src = &src_row[1..];
         let dest_start = y * row_stride;
@@ -153,9 +202,16 @@ fn write_chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
 
 /// Encode an 8-bit RGB non-interlaced PNG (filter type 0, stored zlib).
 pub fn encode_png_rgb(img: &RgbImage) -> Result<Vec<u8>, PngError> {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    if img.pixels.len() != w * h * 3 {
+    let w = usize::try_from(img.width).map_err(|_| PngError::SizeOverflow)?;
+    let h = usize::try_from(img.height).map_err(|_| PngError::SizeOverflow)?;
+    if w == 0 || h == 0 {
+        return Err(PngError::InvalidDimensions);
+    }
+    let expected = w
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or(PngError::SizeOverflow)?;
+    if img.pixels.len() != expected {
         return Err(PngError::BadChunk);
     }
     let filtered = filter_none(w, h, &img.pixels);
@@ -177,8 +233,16 @@ pub fn encode_png_rgb(img: &RgbImage) -> Result<Vec<u8>, PngError> {
     Ok(out)
 }
 
-/// Decode an 8-bit RGB non-interlaced PNG. IDATs are concatenated, inflated, unfiltered.
+/// Decode an 8-bit RGB non-interlaced PNG using the default safety limits.
 pub fn decode_png_rgb(data: &[u8]) -> Result<RgbImage, PngError> {
+    decode_png_rgb_with_limit(data, MAX_DECODED_IMAGE_BYTES)
+}
+
+/// Decode an 8-bit RGB non-interlaced PNG with an explicit inflated-size cap.
+pub fn decode_png_rgb_with_limit(
+    data: &[u8],
+    max_image_bytes: usize,
+) -> Result<RgbImage, PngError> {
     if data.len() < 8 || &data[0..8] != PNG_SIGNATURE {
         return Err(PngError::BadSignature);
     }
@@ -187,17 +251,20 @@ pub fn decode_png_rgb(data: &[u8]) -> Result<RgbImage, PngError> {
     let mut height = 0u32;
     let mut bit_depth = 0u8;
     let mut color_type = 0u8;
+    let mut compression = 0u8;
+    let mut filter = 0u8;
     let mut interlace = 0u8;
     let mut saw_ihdr = false;
     let mut idat = Vec::new();
 
     while i + 12 <= data.len() {
         let len = read_u32_be(&data[i..]).ok_or(PngError::Truncated)? as usize;
-        let ty = data.get(i + 4..i + 8).ok_or(PngError::Truncated)?;
-        let chunk_data = data.get(i + 8..i + 8 + len).ok_or(PngError::Truncated)?;
-        let crc_bytes = data
-            .get(i + 8 + len..i + 12 + len)
-            .ok_or(PngError::Truncated)?;
+        let data_start = i.checked_add(8).ok_or(PngError::SizeOverflow)?;
+        let data_end = data_start.checked_add(len).ok_or(PngError::SizeOverflow)?;
+        let crc_end = data_end.checked_add(4).ok_or(PngError::SizeOverflow)?;
+        let ty = data.get(i + 4..data_start).ok_or(PngError::Truncated)?;
+        let chunk_data = data.get(data_start..data_end).ok_or(PngError::Truncated)?;
+        let crc_bytes = data.get(data_end..crc_end).ok_or(PngError::Truncated)?;
         let expect = u32::from_be_bytes(crc_bytes.try_into().unwrap());
         let mut ty_arr = [0u8; 4];
         ty_arr.copy_from_slice(ty);
@@ -213,6 +280,8 @@ pub fn decode_png_rgb(data: &[u8]) -> Result<RgbImage, PngError> {
                 height = read_u32_be(&chunk_data[4..8]).unwrap();
                 bit_depth = chunk_data[8];
                 color_type = chunk_data[9];
+                compression = chunk_data[10];
+                filter = chunk_data[11];
                 interlace = chunk_data[12];
                 saw_ihdr = true;
             }
@@ -220,21 +289,42 @@ pub fn decode_png_rgb(data: &[u8]) -> Result<RgbImage, PngError> {
             b"IEND" => break,
             _ => {}
         }
-        i += 12 + len;
+        i = crc_end;
     }
 
     if !saw_ihdr {
         return Err(PngError::Truncated);
     }
-    if bit_depth != 8 || color_type != 2 || interlace != 0 {
+    if width == 0 || height == 0 {
+        return Err(PngError::InvalidDimensions);
+    }
+    if bit_depth != 8 || color_type != 2 || compression != 0 || filter != 0 || interlace != 0 {
         return Err(PngError::Unsupported {
             bit_depth,
             color_type,
+            compression,
+            filter,
             interlace,
         });
     }
-    let inflated = zlib_decompress(&idat)?;
-    let pixels = unfilter_scanlines(width as usize, height as usize, 3, &inflated)?;
+    if idat.is_empty() {
+        return Err(PngError::Truncated);
+    }
+
+    let w = usize::try_from(width).map_err(|_| PngError::SizeOverflow)?;
+    let h = usize::try_from(height).map_err(|_| PngError::SizeOverflow)?;
+    let row_stride = w.checked_mul(3).ok_or(PngError::SizeOverflow)?;
+    let scanline_len = row_stride.checked_add(1).ok_or(PngError::SizeOverflow)?;
+    let expected = h.checked_mul(scanline_len).ok_or(PngError::SizeOverflow)?;
+    if expected > max_image_bytes {
+        return Err(PngError::LimitExceeded {
+            actual: expected,
+            limit: max_image_bytes,
+        });
+    }
+
+    let inflated = zlib_decompress_with_limit(&idat, expected)?;
+    let pixels = unfilter_scanlines(w, h, 3, &inflated)?;
     Ok(RgbImage {
         width,
         height,
@@ -242,21 +332,30 @@ pub fn decode_png_rgb(data: &[u8]) -> Result<RgbImage, PngError> {
     })
 }
 
-fn carrier_dims(payload_bytes: usize, width: u32) -> (u32, u32) {
+fn carrier_dims(payload_bytes: usize, width: u32) -> Result<(u32, u32), PngError> {
     let width = width.max(1);
-    let row = (width as usize) * 3;
+    let row = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(3))
+        .ok_or(PngError::SizeOverflow)?;
     let rows = payload_bytes.div_ceil(row).max(1);
-    (width, rows as u32)
+    let h = u32::try_from(rows).map_err(|_| PngError::SizeOverflow)?;
+    Ok((width, h))
 }
 
 /// Pack an MPEG-TS (or any) byte blob into a PNG carrier frame.
 pub fn pack_carrier(ts: &[u8], width: u32) -> Result<Vec<u8>, PngError> {
     let gz = gzip_compress(ts);
-    let total = 8 + 4 + gz.len();
-    let (w, h) = carrier_dims(total, width);
-    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
+    let gz_len = u32::try_from(gz.len()).map_err(|_| PngError::SizeOverflow)?;
+    let total = 12usize.checked_add(gz.len()).ok_or(PngError::SizeOverflow)?;
+    let (w, h) = carrier_dims(total, width)?;
+    let cap = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or(PngError::SizeOverflow)?;
+    let mut pixels = vec![0u8; cap];
     pixels[0..8].copy_from_slice(CARRIER_MAGIC);
-    pixels[8..12].copy_from_slice(&(gz.len() as u32).to_be_bytes());
+    pixels[8..12].copy_from_slice(&gz_len.to_be_bytes());
     pixels[12..12 + gz.len()].copy_from_slice(&gz);
     encode_png_rgb(&RgbImage {
         width: w,
@@ -265,17 +364,32 @@ pub fn pack_carrier(ts: &[u8], width: u32) -> Result<Vec<u8>, PngError> {
     })
 }
 
-/// Unpack MPEG-TS bytes from a PNG carrier frame (exact pixel decode).
+/// Unpack MPEG-TS bytes from a PNG carrier frame using default safety limits.
 pub fn unpack_carrier(png: &[u8]) -> Result<Vec<u8>, PngError> {
-    let img = decode_png_rgb(png)?;
+    unpack_carrier_with_limits(png, DecodeLimits::default())
+}
+
+/// Unpack MPEG-TS bytes from a PNG carrier frame with explicit size bounds.
+pub fn unpack_carrier_with_limits(png: &[u8], limits: DecodeLimits) -> Result<Vec<u8>, PngError> {
+    let img = decode_png_rgb_with_limit(png, limits.max_image_bytes)?;
     if img.pixels.len() < 12 || &img.pixels[0..8] != CARRIER_MAGIC {
         return Err(PngError::CarrierMagic);
     }
     let len = read_u32_be(&img.pixels[8..12]).unwrap() as usize;
-    if img.pixels.len() < 12 + len {
+    if len > limits.max_payload_bytes {
+        return Err(PngError::LimitExceeded {
+            actual: len,
+            limit: limits.max_payload_bytes,
+        });
+    }
+    let end = 12usize.checked_add(len).ok_or(PngError::SizeOverflow)?;
+    if img.pixels.len() < end {
         return Err(PngError::CarrierTruncated);
     }
-    Ok(gzip_decompress(&img.pixels[12..12 + len])?)
+    Ok(gzip_decompress_with_limit(
+        &img.pixels[12..end],
+        limits.max_segment_bytes,
+    )?)
 }
 
 #[cfg(test)]
@@ -336,5 +450,102 @@ mod tests {
         let mut bad = png.clone();
         bad[29] ^= 0xff;
         assert!(decode_png_rgb(&bad).is_err());
+    }
+
+    fn raw_png_with_ihdr(ihdr: [u8; 13], idat: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(PNG_SIGNATURE);
+        write_chunk(&mut out, b"IHDR", &ihdr);
+        write_chunk(&mut out, b"IDAT", idat);
+        write_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn rejects_invalid_compression_and_filter_bytes_in_ihdr() {
+        let idat = zlib_compress(&[0, 1, 2, 3]);
+        // Non-zero compression byte (index 10)
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 2;
+        ihdr[10] = 1;
+        let bad_comp = raw_png_with_ihdr(ihdr, &idat);
+        assert!(matches!(
+            decode_png_rgb(&bad_comp),
+            Err(PngError::Unsupported { compression: 1, .. })
+        ));
+
+        // Non-zero filter method byte (index 11)
+        ihdr[10] = 0;
+        ihdr[11] = 2;
+        let bad_filt = raw_png_with_ihdr(ihdr, &idat);
+        assert!(matches!(
+            decode_png_rgb(&bad_filt),
+            Err(PngError::Unsupported { filter: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_overflow_and_zero_dimensions_without_panicking() {
+        let idat = zlib_compress(&[0, 1, 2, 3]);
+        // Zero width
+        let mut zero_w = [0u8; 13];
+        zero_w[4..8].copy_from_slice(&4u32.to_be_bytes());
+        zero_w[8] = 8;
+        zero_w[9] = 2;
+        assert_eq!(
+            decode_png_rgb(&raw_png_with_ihdr(zero_w, &idat)),
+            Err(PngError::InvalidDimensions)
+        );
+
+        // Huge dimensions that would overflow or exceed cap
+        let mut huge = [0u8; 13];
+        huge[0..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        huge[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        huge[8] = 8;
+        huge[9] = 2;
+        let err = decode_png_rgb(&raw_png_with_ihdr(huge, &idat)).unwrap_err();
+        assert!(matches!(
+            err,
+            PngError::SizeOverflow | PngError::LimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn unpack_carrier_enforces_limits() {
+        let ts = vec![0x47u8; 16 * 1024];
+        let png = pack_carrier(&ts, 64).unwrap();
+
+        let err_seg = unpack_carrier_with_limits(
+            &png,
+            DecodeLimits {
+                max_segment_bytes: 1024,
+                ..DecodeLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_seg, PngError::Inflate(CodecError::OutputLimit));
+
+        let err_payload = unpack_carrier_with_limits(
+            &png,
+            DecodeLimits {
+                max_payload_bytes: 16,
+                ..DecodeLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_payload, PngError::LimitExceeded { .. }));
+
+        let err_img = unpack_carrier_with_limits(
+            &png,
+            DecodeLimits {
+                max_image_bytes: 32,
+                ..DecodeLimits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_img, PngError::LimitExceeded { .. }));
     }
 }

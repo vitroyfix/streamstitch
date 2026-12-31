@@ -4,6 +4,7 @@
  */
 
 const TS_PACKET_SIZE = 188;
+const TS_NULL_PID = 0x1fff;
 /** 2^33 — must NOT use `1 << 33` in JS (shifts are mod 32). */
 const PTS_MOD = 0x2_0000_0000;
 const JUMP_THRESHOLD = 45_000; // 0.5 s at 90 kHz
@@ -15,25 +16,151 @@ const MAGIC = new TextEncoder().encode("TIKTIKPX");
 const HEADER_SIZE = 12; // magic (8) + length (4)
 const BPP = 3; // 8-bit RGB
 
+/** Default safety caps for untrusted PNG carriers (64 MiB). */
+const MAX_DECODED_IMAGE_BYTES = 64 * 1024 * 1024;
+const MAX_CARRIER_PAYLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_SEGMENT_BYTES = 64 * 1024 * 1024;
+
+export interface DecodeLimits {
+  maxImageBytes?: number;
+  maxPayloadBytes?: number;
+  maxSegmentBytes?: number;
+}
+
 /** Stream IDs whose PES header has no PTS/DTS fields (ISO 13818-1). */
 const NO_PTS_DTS_STREAM_IDS = new Set([
   0xbc, 0xbe, 0xbf, 0xf0, 0xf1, 0xf2, 0xf8, 0xff,
 ]);
 /**
- * Only these PES stream IDs drive jump detection (ISO 13818-1 Table 2-22).
- * Other timestamped PES (e.g. 0xBD subtitles, 0xFD) still receive the offset.
+ * Only these PES stream IDs (plus PMT-declared AC-3/E-AC-3 on 0xBD) drive jump
+ * detection (ISO 13818-1 Table 2-22). Other timestamped PES (e.g. subtitles on
+ * 0xBD, metadata on 0xFD) still receive the offset.
  */
 const VIDEO_STREAM_ID_MIN = 0xe0;
 const VIDEO_STREAM_ID_MAX = 0xef;
 const AUDIO_STREAM_ID_MIN = 0xc0;
 const AUDIO_STREAM_ID_MAX = 0xdf;
+const PRIVATE_STREAM_1 = 0xbd;
 
-/** True for MPEG video (0xE0-0xEF) and audio (0xC0-0xDF) stream IDs. */
-function detectsJumps(streamId: number): boolean {
+const PMT_STREAM_TYPE_PRIVATE_DATA = 0x06;
+const PMT_STREAM_TYPE_AC3 = 0x81;
+const PMT_STREAM_TYPE_EAC3 = 0x87;
+const DESC_REGISTRATION = 0x05;
+const DESC_DVB_AC3 = 0x6a;
+const DESC_DVB_EAC3 = 0x7a;
+const REG_AC3 = new TextEncoder().encode("AC-3");
+const REG_EAC3 = new TextEncoder().encode("EAC3");
+
+export interface TsFixStats {
+  packets: number;
+  pesTimestamps: number;
+  jumps: number;
+  finalOffset: number;
+  pcrsAdjusted: number;
+  continuityErrors: number;
+}
+
+/** True for MPEG video (0xE0-0xEF), MPEG audio (0xC0-0xDF), or PMT-declared AC-3/E-AC-3 on 0xBD. */
+function detectsJumps(
+  streamId: number,
+  pid = -1,
+  audioPrivatePids?: Set<number>,
+): boolean {
+  if (streamId >= VIDEO_STREAM_ID_MIN && streamId <= VIDEO_STREAM_ID_MAX) {
+    return true;
+  }
+  if (streamId >= AUDIO_STREAM_ID_MIN && streamId <= AUDIO_STREAM_ID_MAX) {
+    return true;
+  }
   return (
-    (streamId >= VIDEO_STREAM_ID_MIN && streamId <= VIDEO_STREAM_ID_MAX) ||
-    (streamId >= AUDIO_STREAM_ID_MIN && streamId <= AUDIO_STREAM_ID_MAX)
+    streamId === PRIVATE_STREAM_1 &&
+    audioPrivatePids !== undefined &&
+    audioPrivatePids.has(pid)
   );
+}
+
+function descriptorsIndicateAc3(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+): boolean {
+  let pos = start;
+  while (pos + 2 <= end) {
+    const tag = buf[pos]!;
+    const dlen = buf[pos + 1]!;
+    if (pos + 2 + dlen > end) break;
+    if (tag === DESC_DVB_AC3 || tag === DESC_DVB_EAC3) return true;
+    if (tag === DESC_REGISTRATION && dlen >= 4) {
+      if (bytesEqual(buf, REG_AC3, pos + 2) || bytesEqual(buf, REG_EAC3, pos + 2)) {
+        return true;
+      }
+    }
+    pos += 2 + dlen;
+  }
+  return false;
+}
+
+function parsePatSection(
+  buf: Uint8Array,
+  payload: number,
+  limit: number,
+  pmtPids: Set<number>,
+): void {
+  if (payload >= limit) return;
+  const pointer = buf[payload]!;
+  const sec = payload + 1 + pointer;
+  if (sec + 3 > limit) return;
+  if (buf[sec] !== 0x00 || (buf[sec + 1]! & 0x80) === 0) return;
+  const secLen = ((buf[sec + 1]! & 0x0f) << 8) | buf[sec + 2]!;
+  const secEnd = sec + 3 + secLen;
+  if (secLen < 9 || secEnd > limit) return;
+  const bodyEnd = secEnd - 4;
+  let pos = sec + 8;
+  while (pos + 4 <= bodyEnd) {
+    const programNum = (buf[pos]! << 8) | buf[pos + 1]!;
+    const progPid = ((buf[pos + 2]! & 0x1f) << 8) | buf[pos + 3]!;
+    if (programNum !== 0) pmtPids.add(progPid);
+    pos += 4;
+  }
+}
+
+function parsePmtSection(
+  buf: Uint8Array,
+  payload: number,
+  limit: number,
+  audioPrivatePids: Set<number>,
+): void {
+  if (payload >= limit) return;
+  const pointer = buf[payload]!;
+  const sec = payload + 1 + pointer;
+  if (sec + 3 > limit) return;
+  if (buf[sec] !== 0x02 || (buf[sec + 1]! & 0x80) === 0) return;
+  const secLen = ((buf[sec + 1]! & 0x0f) << 8) | buf[sec + 2]!;
+  const secEnd = sec + 3 + secLen;
+  if (secLen < 13 || secEnd > limit) return;
+  const bodyEnd = secEnd - 4;
+  if (sec + 12 > bodyEnd) return;
+  const progInfoLen = ((buf[sec + 10]! & 0x0f) << 8) | buf[sec + 11]!;
+  let pos = sec + 12 + progInfoLen;
+  while (pos + 5 <= bodyEnd) {
+    const streamType = buf[pos]!;
+    const elemPid = ((buf[pos + 1]! & 0x1f) << 8) | buf[pos + 2]!;
+    const esInfoLen = ((buf[pos + 3]! & 0x0f) << 8) | buf[pos + 4]!;
+    const descStart = pos + 5;
+    const descEnd = descStart + esInfoLen;
+    if (descEnd > bodyEnd) break;
+    const isAc3 =
+      streamType === PMT_STREAM_TYPE_AC3 ||
+      streamType === PMT_STREAM_TYPE_EAC3 ||
+      (streamType === PMT_STREAM_TYPE_PRIVATE_DATA &&
+        descriptorsIndicateAc3(buf, descStart, descEnd));
+    if (isAc3) {
+      audioPrivatePids.add(elemPid);
+    } else {
+      audioPrivatePids.delete(elemPid);
+    }
+    pos = descEnd;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -97,11 +224,37 @@ function bytesEqual(a: Uint8Array, b: Uint8Array, aOff = 0): boolean {
 async function decompress(
   data: Uint8Array,
   format: CompressionFormat,
+  maxBytes: number,
 ): Promise<Uint8Array> {
+  if (maxBytes < 0) {
+    throw new Error("maxBytes must be non-negative");
+  }
   const ds = new DecompressionStream(format);
   const stream = new Blob([data]).stream().pipeThrough(ds);
-  const ab = await new Response(stream).arrayBuffer();
-  return new Uint8Array(ab);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`decompressed data exceeds limit (${maxBytes} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, off);
+    off += chunk.byteLength;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -163,12 +316,14 @@ function unfilterRow(
 
 /**
  * Decode an 8-bit RGB non-interlaced PNG into raw pixels.
- * Concatenates all IDAT chunks, inflates via DecompressionStream("deflate"),
- * and unfilters types 0–4.
+ * Concatenates all IDAT chunks, inflates via DecompressionStream("deflate")
+ * with an upper size bound, and unfilters types 0–4.
  */
 export async function decodePng(
   data: Uint8Array,
+  limits: Pick<DecodeLimits, "maxImageBytes"> = {},
 ): Promise<{ rgb: Uint8Array; width: number; height: number }> {
+  const maxImageBytes = limits.maxImageBytes ?? MAX_DECODED_IMAGE_BYTES;
   if (!bytesEqual(data, PNG_SIGNATURE)) {
     throw new Error("missing PNG signature");
   }
@@ -206,6 +361,9 @@ export async function decodePng(
       if (length !== 13) throw new Error("invalid IHDR length");
       width = readU32BE(chunkData, 0);
       height = readU32BE(chunkData, 4);
+      if (width === 0 || height === 0) {
+        throw new Error("PNG width and height must be positive");
+      }
       const bitDepth = chunkData[8]!;
       const colorType = chunkData[9]!;
       const compression = chunkData[10]!;
@@ -233,6 +391,14 @@ export async function decodePng(
   if (width < 0 || height < 0) throw new Error("PNG missing IHDR");
   if (idatTotal === 0) throw new Error("PNG missing IDAT");
 
+  const stride = width * BPP;
+  const expected = height * (1 + stride);
+  if (!Number.isSafeInteger(expected) || expected > maxImageBytes) {
+    throw new Error(
+      `PNG image size ${expected} exceeds limit (${maxImageBytes} bytes)`,
+    );
+  }
+
   const idat = new Uint8Array(idatTotal);
   let o = 0;
   for (const part of idatParts) {
@@ -240,9 +406,7 @@ export async function decodePng(
     o += part.length;
   }
 
-  const raw = await decompress(idat, "deflate");
-  const stride = width * BPP;
-  const expected = height * (1 + stride);
+  const raw = await decompress(idat, "deflate", expected);
   if (raw.length !== expected) {
     throw new Error(`inflated size ${raw.length} != expected ${expected}`);
   }
@@ -265,7 +429,12 @@ export async function decodePng(
 /**
  * Pull the gzipped MPEG-TS segment out of RGB frame pixels (TIKTIKPX carrier).
  */
-export async function extractSegmentFromPixels(rgb: Uint8Array): Promise<Uint8Array> {
+export async function extractSegmentFromPixels(
+  rgb: Uint8Array,
+  limits: Pick<DecodeLimits, "maxPayloadBytes" | "maxSegmentBytes"> = {},
+): Promise<Uint8Array> {
+  const maxPayloadBytes = limits.maxPayloadBytes ?? MAX_CARRIER_PAYLOAD_BYTES;
+  const maxSegmentBytes = limits.maxSegmentBytes ?? MAX_SEGMENT_BYTES;
   if (rgb.length < HEADER_SIZE) {
     throw new Error("frame too small for carrier header");
   }
@@ -275,17 +444,25 @@ export async function extractSegmentFromPixels(rgb: Uint8Array): Promise<Uint8Ar
     );
   }
   const length = readU32BE(rgb, 8);
+  if (length > maxPayloadBytes) {
+    throw new Error(
+      `declared payload length ${length} exceeds limit (${maxPayloadBytes} bytes)`,
+    );
+  }
   const end = HEADER_SIZE + length;
   if (end > rgb.length) {
     throw new Error(`payload length ${length} exceeds frame size ${rgb.length}`);
   }
-  return decompress(rgb.subarray(HEADER_SIZE, end), "gzip");
+  return decompress(rgb.subarray(HEADER_SIZE, end), "gzip", maxSegmentBytes);
 }
 
 /** Decode a carrier PNG frame and return the embedded MPEG-TS segment bytes. */
-export async function pngToSegment(pngData: Uint8Array): Promise<Uint8Array> {
-  const { rgb } = await decodePng(pngData);
-  return extractSegmentFromPixels(rgb);
+export async function pngToSegment(
+  pngData: Uint8Array,
+  limits: DecodeLimits = {},
+): Promise<Uint8Array> {
+  const { rgb } = await decodePng(pngData, limits);
+  return extractSegmentFromPixels(rgb, limits);
 }
 
 // ---------------------------------------------------------------------------
@@ -483,69 +660,105 @@ function pushRecent(recentSteps: Map<number, number[]>, pid: number, step: numbe
 }
 
 /**
- * Remove large timestamp jumps from an MPEG-TS byte string.
+ * Constant-memory streaming MPEG-TS timestamp repairer.
  *
- * Walks 188-byte packets. At each PES start, reads DTS (or PTS if no DTS).
- * Maintains one shared offset across PIDs. Per PID, typical is the median of
- * the last few positive normal steps. A step on PID X is a jump only if
- * step > typical[X] + 45000 or step < -45000 (with fallback before samples
- * exist); then (unsigned_step - typical) is added to the shared offset.
- * Only video (0xE0-0xEF) and audio (0xC0-0xDF) PES drive jump detection.
- * Subtracts the offset from every PTS, DTS, and PCR base, modulo 2^33.
- * PES is processed before PCR in the same packet. PTS/DTS prefix nibbles
- * are preserved.
+ * Accepts arbitrary byte chunks via `push()`, buffers at most 187 trailing
+ * bytes across calls, tracks PAT/PMT AC-3 audio PIDs and continuity counters,
+ * and returns any trailing non-aligned bytes on `flush()`.
  */
-export function fixTimestamps(data: Uint8Array): Uint8Array {
-  if (data.length < TS_PACKET_SIZE) {
-    return new Uint8Array(data);
+export class TsFixer {
+  private offset = 0;
+  private readonly recentSteps = new Map<number, number[]>();
+  private readonly prevOut = new Map<number, number>();
+  private readonly pmtPids = new Set<number>();
+  private readonly audioPrivatePids = new Set<number>();
+  private readonly prevCc = new Map<number, number>();
+  private carry = new Uint8Array(0);
+  private stats: TsFixStats = {
+    packets: 0,
+    pesTimestamps: 0,
+    jumps: 0,
+    finalOffset: 0,
+    pcrsAdjusted: 0,
+    continuityErrors: 0,
+  };
+
+  getStats(): TsFixStats {
+    return { ...this.stats };
   }
 
-  const buf = new Uint8Array(data);
-  const n = data.length - (data.length % TS_PACKET_SIZE);
+  private trackContinuity(buf: Uint8Array, base: number, pid: number): void {
+    if (pid === TS_NULL_PID) return;
+    const afc = (buf[base + 3]! >> 4) & 0x03;
+    const cc = buf[base + 3]! & 0x0f;
+    let discontinuity = false;
+    if (afc === 2 || afc === 3) {
+      const adaptLen = buf[base + 4]!;
+      if (adaptLen >= 1 && (buf[base + 5]! & 0x80) !== 0) {
+        discontinuity = true;
+      }
+    }
+    if (afc !== 1 && afc !== 3) {
+      if (discontinuity) this.prevCc.delete(pid);
+      return;
+    }
+    const prev = this.prevCc.get(pid);
+    if (prev !== undefined && !discontinuity) {
+      if (cc !== prev && cc !== ((prev + 1) & 0x0f)) {
+        this.stats.continuityErrors += 1;
+      }
+    }
+    this.prevCc.set(pid, cc);
+  }
 
-  let offset = 0;
-  // Per-PID recent positive normal steps; offset stays shared across PIDs.
-  const recentSteps = new Map<number, number[]>();
-  // Last *corrected* timeline timestamp per PID.
-  const prevOut = new Map<number, number>();
-
-  for (let base = 0; base < n; base += TS_PACKET_SIZE) {
-    if (buf[base] !== 0x47) continue;
+  private processPacket(buf: Uint8Array, base: number): void {
+    this.stats.packets += 1;
+    if (buf[base] !== 0x47) return;
 
     const pid = ((buf[base + 1]! & 0x1f) << 8) | buf[base + 2]!;
     const pusi = (buf[base + 1]! >> 6) & 0x01;
     const packetEnd = base + TS_PACKET_SIZE;
 
+    this.trackContinuity(buf, base, pid);
+
     // PES before PCR so a jump packet's PCR already sees the new offset.
     if (pusi) {
       const payload = payloadOffset(buf, base);
       if (payload !== null && payload < packetEnd) {
-        const parsed = parsePesTimestamps(buf, payload, packetEnd);
-        if (parsed !== null) {
-          const { pts, dts, ptsOff, dtsOff, timeline } = parsed;
-          let corrected = mod33(timeline - offset);
-          if (detectsJumps(buf[payload + 3]!)) {
-            const prev = prevOut.get(pid);
-            if (prev !== undefined) {
-              const step = mod33(corrected - prev);
-              const stepSigned = signedDelta(prev, corrected);
-              if (isJump(stepSigned, pid, recentSteps)) {
-                const typ = typicalFor(pid, recentSteps);
-                offset = mod33(offset + step - typ);
-                corrected = mod33(timeline - offset);
-                // Do not update recent_steps on a jump.
-              } else if (stepSigned > 0) {
-                pushRecent(recentSteps, pid, stepSigned);
+        if (pid === 0x0000) {
+          parsePatSection(buf, payload, packetEnd, this.pmtPids);
+        } else if (this.pmtPids.has(pid)) {
+          parsePmtSection(buf, payload, packetEnd, this.audioPrivatePids);
+        } else {
+          const parsed = parsePesTimestamps(buf, payload, packetEnd);
+          if (parsed !== null) {
+            const { pts, dts, ptsOff, dtsOff, timeline } = parsed;
+            this.stats.pesTimestamps += 1;
+            let corrected = mod33(timeline - this.offset);
+            if (detectsJumps(buf[payload + 3]!, pid, this.audioPrivatePids)) {
+              const prev = this.prevOut.get(pid);
+              if (prev !== undefined) {
+                const step = mod33(corrected - prev);
+                const stepSigned = signedDelta(prev, corrected);
+                if (isJump(stepSigned, pid, this.recentSteps)) {
+                  const typ = typicalFor(pid, this.recentSteps);
+                  this.offset = mod33(this.offset + step - typ);
+                  corrected = mod33(timeline - this.offset);
+                  this.stats.jumps += 1;
+                  // Do not update recent_steps on a jump.
+                } else if (stepSigned > 0) {
+                  pushRecent(this.recentSteps, pid, stepSigned);
+                }
               }
+              this.prevOut.set(pid, corrected);
             }
-            prevOut.set(pid, corrected);
-          }
 
-          if (pts !== null && ptsOff !== null) {
-            writePts(buf, ptsOff, mod33(pts - offset), (buf[ptsOff]! >> 4) & 0xf);
-          }
-          if (dts !== null && dtsOff !== null) {
-            writePts(buf, dtsOff, mod33(dts - offset), (buf[dtsOff]! >> 4) & 0xf);
+            if (pts !== null && ptsOff !== null) {
+              writePts(buf, ptsOff, mod33(pts - this.offset), (buf[ptsOff]! >> 4) & 0xf);
+            }
+            if (dts !== null && dtsOff !== null) {
+              writePts(buf, dtsOff, mod33(dts - this.offset), (buf[dtsOff]! >> 4) & 0xf);
+            }
           }
         }
       }
@@ -554,11 +767,71 @@ export function fixTimestamps(data: Uint8Array): Uint8Array {
     const pOff = pcrOffset(buf, base);
     if (pOff !== null && pOff + 6 <= packetEnd) {
       const pcrBase = readPcrBase(buf, pOff);
-      writePcrBase(buf, pOff, mod33(pcrBase - offset));
+      writePcrBase(buf, pOff, mod33(pcrBase - this.offset));
+      this.stats.pcrsAdjusted += 1;
     }
+
+    this.stats.finalOffset = this.offset;
   }
 
-  return buf;
+  /** Feed an arbitrary byte chunk and return repaired complete packets. */
+  push(chunk: Uint8Array): Uint8Array {
+    if (chunk.length === 0) return new Uint8Array(0);
+    let buf: Uint8Array;
+    if (this.carry.length > 0) {
+      buf = new Uint8Array(this.carry.length + chunk.length);
+      buf.set(this.carry, 0);
+      buf.set(chunk, this.carry.length);
+      this.carry = new Uint8Array(0);
+    } else {
+      buf = new Uint8Array(chunk);
+    }
+
+    const complete = buf.length - (buf.length % TS_PACKET_SIZE);
+    for (let base = 0; base < complete; base += TS_PACKET_SIZE) {
+      this.processPacket(buf, base);
+    }
+
+    if (complete < buf.length) {
+      this.carry = buf.slice(complete);
+    }
+    return complete === buf.length ? buf : buf.subarray(0, complete);
+  }
+
+  /** Return any buffered trailing (<188 B) bytes untouched and clear carry. */
+  flush(): Uint8Array {
+    if (this.carry.length === 0) return new Uint8Array(0);
+    const out = this.carry;
+    this.carry = new Uint8Array(0);
+    return out;
+  }
+}
+
+/**
+ * Remove large timestamp jumps from an MPEG-TS byte string.
+ *
+ * Walks 188-byte packets. At each PES start, reads DTS (or PTS if no DTS).
+ * Maintains one shared offset across PIDs. Per PID, typical is the median of
+ * the last few positive normal steps. A step on PID X is a jump only if
+ * step > typical[X] + 45000 or step < -45000 (with fallback before samples
+ * exist); then (unsigned_step - typical) is added to the shared offset.
+ * Video (0xE0-0xEF), MPEG audio (0xC0-0xDF), and PMT-declared AC-3/E-AC-3
+ * audio (0xBD) PES drive jump detection. Subtracts the offset from every PTS,
+ * DTS, and PCR base, modulo 2^33. PES is processed before PCR in the same
+ * packet. PTS/DTS prefix nibbles are preserved.
+ */
+export function fixTimestamps(data: Uint8Array): Uint8Array {
+  if (data.length < TS_PACKET_SIZE) {
+    return new Uint8Array(data);
+  }
+  const fixer = new TsFixer();
+  const head = fixer.push(data);
+  const tail = fixer.flush();
+  if (tail.length === 0) return head;
+  const out = new Uint8Array(head.length + tail.length);
+  out.set(head, 0);
+  out.set(tail, head.length);
+  return out;
 }
 
 export {
@@ -569,6 +842,9 @@ export {
   HEADER_SIZE,
   BPP,
   PNG_SIGNATURE,
+  MAX_DECODED_IMAGE_BYTES,
+  MAX_CARRIER_PAYLOAD_BYTES,
+  MAX_SEGMENT_BYTES,
   writeU32BE,
   readU32BE,
   mod33,

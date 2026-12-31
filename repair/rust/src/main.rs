@@ -57,12 +57,13 @@ fn main() -> ExitCode {
     }
 
     eprintln!(
-        "packets={} pes_timestamps={} jumps={} final_offset={} pcrs_adjusted={} out_bytes={}",
+        "packets={} pes_timestamps={} jumps={} final_offset={} pcrs_adjusted={} continuity_errors={} out_bytes={}",
         stats.packets,
         stats.pes_timestamps,
         stats.jumps,
         stats.final_offset,
         stats.pcrs_adjusted,
+        stats.continuity_errors,
         data.len()
     );
     ExitCode::SUCCESS
