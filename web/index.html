@@ -179,22 +179,78 @@
 
         <article class="panel">
           <div class="panel-head">
-            <span class="panel-title">TIKTIKPX PNG carrier lab</span>
+            <span class="panel-title">PixelVault v2 — Corrupt &amp; Recover (Reed-Solomon + ChaCha20)</span>
           </div>
           <div class="carrier-body">
+            <div class="field-row">
+              <input
+                class="text-input"
+                id="vault-pass"
+                type="password"
+                placeholder="Optional passphrase (ChaCha20 + HMAC-SHA256)"
+              />
+              <button class="btn btn-primary" id="btn-vault-pack" type="button" disabled>Pack RS PNG</button>
+            </div>
             <div class="toolbar">
-              <button class="btn" id="btn-pack-png" type="button" disabled>Pack active .ts into PNG</button>
-              <button class="btn" id="btn-verify-png" type="button" disabled>Unpack &amp; verify byte-exact</button>
-              <button class="btn" id="btn-download-png" type="button" disabled>Download PNG</button>
+              <button class="btn btn-fault" id="btn-vault-burst" type="button" disabled>Inject 60 B scribble</button>
+              <button class="btn" id="btn-vault-recover" type="button" disabled>Recover in WASM</button>
+              <button class="btn" id="btn-vault-download" type="button" disabled>Download PNG</button>
             </div>
-            <div class="carrier-preview" id="carrier-preview">
-              <span class="video-placeholder">Pack a segment to inspect its lossless RGB carrier frame</span>
+            <div class="carrier-preview" id="vault-preview">
+              <canvas id="vault-canvas" class="interactive-canvas" hidden></canvas>
+              <span class="video-placeholder" id="vault-placeholder">Pack a stream, then scribble directly on the carrier pixels to test Reed-Solomon recovery</span>
             </div>
-            <div class="perf-readout" id="carrier-meta">
-              <div>Layout: 8 B magic (TIKTIKPX) + 4 B length + gzip payload</div>
+            <div class="perf-readout" id="vault-meta">
+              <div>RS(255, 223) + cross-block interleaving · corrects up to 16 corrupted bytes per block</div>
             </div>
           </div>
         </article>
+      </section>
+
+      <section class="panel" aria-label="Invisible frame message steganography">
+        <div class="panel-head">
+          <span class="panel-title">Invisible Message in Frame (RGB LSB Steganography + HMAC)</span>
+          <label class="legend-toggle" style="font-size: 12px">
+            <input type="checkbox" id="toggle-stego-diff" />
+            Amplify pixel diff (×255)
+          </label>
+        </div>
+        <div class="carrier-body">
+          <div class="field-row">
+            <button class="btn" id="btn-stego-capture" type="button">Capture frame / sample</button>
+            <input
+              class="text-input"
+              id="stego-message"
+              type="text"
+              value="Streamstitch verified capture · 0 splices · authentic timeline"
+              placeholder="Secret message or provenance JSON to hide invisibly in pixels"
+            />
+            <input
+              class="text-input"
+              id="stego-pass"
+              type="password"
+              style="max-width: 210px"
+              placeholder="Optional passphrase"
+            />
+            <button class="btn btn-primary" id="btn-stego-hide" type="button" disabled>Hide in pixels</button>
+            <button class="btn" id="btn-stego-extract" type="button" disabled>Extract &amp; verify</button>
+          </div>
+          <div class="stego-views">
+            <div class="stego-tile">
+              <img id="stego-orig-img" alt="Original frame" hidden />
+              <span class="video-placeholder" id="stego-orig-placeholder">Capture a video frame or generate a sample cover frame</span>
+              <span class="stego-caption">Original RGB frame</span>
+            </div>
+            <div class="stego-tile">
+              <img id="stego-out-img" alt="Stego frame with hidden message" hidden />
+              <span class="video-placeholder" id="stego-out-placeholder">Hidden message frame (±1 LSB, invisible to eye)</span>
+              <span class="stego-caption" id="stego-out-caption">Stego frame</span>
+            </div>
+          </div>
+          <div class="perf-readout" id="stego-meta">
+            <div>LSB steganography modifies at most 1 bit per RGB channel (max channel delta = 1)</div>
+          </div>
+        </div>
       </section>
     </main>
 

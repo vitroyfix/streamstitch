@@ -12,6 +12,7 @@ pub mod png;
 pub mod remux;
 pub mod ts;
 pub mod tsfix;
+pub mod vault;
 
 pub use audit::{
     audit_mpegts, evaluate_policy, AuditFinding, AuditPolicy, AuditReport, AuditVerdict,
@@ -19,6 +20,11 @@ pub use audit::{
 };
 pub use chaos::{inject_faults, ChaosFault};
 pub use remux::{remux_ts_to_mp4, repair_and_remux_mp4, RemuxError};
+pub use vault::{
+    hex_encode, hmac_sha256, pack_vault_v2, rs_decode_block, rs_encode_block, sha256,
+    stego_diff_png, stego_embed_png, stego_extract_png, unpack_vault_v2, StegoReport, VaultError,
+    VaultReport, STEGO_MAGIC, VAULT_MAGIC,
+};
 
 pub use deflate::{
     gzip_compress, gzip_decompress, gzip_decompress_with_limit, zlib_compress, zlib_decompress,

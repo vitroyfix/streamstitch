@@ -4,6 +4,7 @@
  */
 
 const textDecoder = new TextDecoder("utf-8");
+const textEncoder = new TextEncoder();
 
 function buildDummyWbindgenImports(wasmModule) {
   const imports = {};
@@ -57,6 +58,43 @@ export async function loadStreamstitchWasm(source = "/wasm/stream_wasm.wasm") {
     }
   }
 
+  function readMetaJson() {
+    const ptr = ex.wasm_meta_ptr();
+    const len = ex.wasm_meta_len();
+    return JSON.parse(textDecoder.decode(new Uint8Array(ex.memory.buffer, ptr, len)));
+  }
+
+  function callWithBuffers(fn, buffers, ...extraArgs) {
+    const allocs = buffers.map((buf) => {
+      const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      const ptr = ex.wasm_alloc(data.length);
+      if (data.length > 0) {
+        new Uint8Array(ex.memory.buffer, ptr, data.length).set(data);
+      }
+      return { ptr, len: data.length };
+    });
+    try {
+      const flatArgs = [];
+      for (const a of allocs) {
+        flatArgs.push(a.ptr, a.len);
+      }
+      const rc = fn(...flatArgs, ...extraArgs);
+      if (rc !== 0) {
+        const errPtr = ex.wasm_error_ptr();
+        const errLen = ex.wasm_error_len();
+        const msg = textDecoder.decode(new Uint8Array(ex.memory.buffer, errPtr, errLen));
+        throw new Error(msg || `WASM call failed with code ${rc}`);
+      }
+      const resPtr = ex.wasm_result_ptr();
+      const resLen = ex.wasm_result_len();
+      return new Uint8Array(ex.memory.buffer, resPtr, resLen).slice();
+    } finally {
+      for (const a of allocs) {
+        ex.wasm_free(a.ptr, a.len);
+      }
+    }
+  }
+
   return {
     wasmBytes: bytes.byteLength,
 
@@ -96,6 +134,58 @@ export async function loadStreamstitchWasm(source = "/wasm/stream_wasm.wasm") {
 
     pngUnpack(pngBytes) {
       return callWithBytes(ex.wasm_png_unpack, pngBytes);
+    },
+
+    pngEncodeRgb(rgbBytes, width, height) {
+      return callWithBytes(ex.wasm_png_encode_rgb, rgbBytes, width >>> 0, height >>> 0);
+    },
+
+    pngDecodeRgb(pngBytes) {
+      const pixels = callWithBytes(ex.wasm_png_decode_rgb, pngBytes);
+      const { width, height } = readMetaJson();
+      return { pixels, width, height };
+    },
+
+    vaultPack(dataBytes, passphrase = "", width = 240) {
+      return callWithBuffers(
+        ex.wasm_vault_pack,
+        [dataBytes, textEncoder.encode(passphrase)],
+        width >>> 0,
+      );
+    },
+
+    vaultUnpack(pngBytes, passphrase = "") {
+      const payload = callWithBuffers(ex.wasm_vault_unpack, [
+        pngBytes,
+        textEncoder.encode(passphrase),
+      ]);
+      const meta = readMetaJson();
+      return {
+        payload,
+        bytesCorrected: meta.bytes_corrected,
+        encrypted: meta.encrypted,
+        sha256: meta.sha256,
+      };
+    },
+
+    stegoEmbed(coverPngBytes, message, passphrase = "") {
+      return callWithBuffers(ex.wasm_stego_embed, [
+        coverPngBytes,
+        textEncoder.encode(message),
+        textEncoder.encode(passphrase),
+      ]);
+    },
+
+    stegoExtract(stegoPngBytes, passphrase = "") {
+      const jsonBytes = callWithBuffers(ex.wasm_stego_extract, [
+        stegoPngBytes,
+        textEncoder.encode(passphrase),
+      ]);
+      return JSON.parse(textDecoder.decode(jsonBytes));
+    },
+
+    stegoDiff(origPngBytes, stegoPngBytes) {
+      return callWithBuffers(ex.wasm_stego_diff, [origPngBytes, stegoPngBytes]);
     },
   };
 }

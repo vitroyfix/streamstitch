@@ -1,19 +1,31 @@
-//! Pack / unpack MPEG-TS inside a PNG carrier frame.
+//! Pack / unpack MPEG-TS inside PNG carriers (v1 TIKTIKPX & v2 PixelVault
+//! Reed-Solomon/encrypted) and hide/extract invisible RGB LSB frame messages.
 //!
 //! Usage:
-//!   encode-rust pack   [--width N] <input.ts> <output.png>
-//!   encode-rust unpack <input.png> <output.ts>
+//!   encode-rust pack        [--width N] <input.ts> <output.png>
+//!   encode-rust unpack      <input.png> <output.ts>
+//!   encode-rust vault-pack  [--width N] [--passphrase P] <input.ts> <output.png>
+//!   encode-rust vault-unpack [--passphrase P] <input.png> <output.ts>
+//!   encode-rust stego-hide  --message M [--passphrase P] <cover.png> <output.png>
+//!   encode-rust stego-read  [--passphrase P] <stego.png>
 
 use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use stream_core::{pack_carrier, unpack_carrier};
+use stream_core::{
+    pack_carrier, pack_vault_v2, stego_embed_png, stego_extract_png, unpack_carrier,
+    unpack_vault_v2,
+};
 
 fn usage(prog: &str) {
     eprintln!("Usage:");
     eprintln!("  {prog} pack [--width N] <input.ts> <output.png>");
     eprintln!("  {prog} unpack <input.png> <output.ts>");
+    eprintln!("  {prog} vault-pack [--width N] [--passphrase P] <input.ts> <output.png>");
+    eprintln!("  {prog} vault-unpack [--passphrase P] <input.png> <output.ts>");
+    eprintln!("  {prog} stego-hide --message M [--passphrase P] <cover.png> <output.png>");
+    eprintln!("  {prog} stego-read [--passphrase P] <stego.png>");
 }
 
 fn main() -> ExitCode {
@@ -107,6 +119,209 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             eprintln!("unpacked in_bytes={} out_bytes={}", png.len(), ts.len());
+            ExitCode::SUCCESS
+        }
+        "vault-pack" => {
+            let mut width: u32 = 320;
+            let mut passphrase = String::new();
+            let mut rest: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--width" => {
+                        i += 1;
+                        match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                            Some(w) if w > 0 => width = w,
+                            _ => {
+                                eprintln!("invalid --width");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    "--passphrase" => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(p) => passphrase = p.clone(),
+                            None => {
+                                eprintln!("missing --passphrase");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    _ => rest.push(args[i].clone()),
+                }
+                i += 1;
+            }
+            if rest.len() != 2 {
+                usage(&prog);
+                return ExitCode::from(2);
+            }
+            let data = match fs::read(&rest[0]) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error reading {}: {e}", rest[0]);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let png = match pack_vault_v2(&data, &passphrase, width) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = fs::write(&rest[1], &png) {
+                eprintln!("error writing {}: {e}", rest[1]);
+                return ExitCode::FAILURE;
+            }
+            eprintln!(
+                "vault-packed in_bytes={} out_bytes={} encrypted={} width={}",
+                data.len(),
+                png.len(),
+                !passphrase.is_empty(),
+                width
+            );
+            ExitCode::SUCCESS
+        }
+        "vault-unpack" => {
+            let mut passphrase = String::new();
+            let mut rest: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--passphrase" {
+                    i += 1;
+                    match args.get(i) {
+                        Some(p) => passphrase = p.clone(),
+                        None => {
+                            eprintln!("missing --passphrase");
+                            return ExitCode::from(2);
+                        }
+                    }
+                } else {
+                    rest.push(args[i].clone());
+                }
+                i += 1;
+            }
+            if rest.len() != 2 {
+                usage(&prog);
+                return ExitCode::from(2);
+            }
+            let png = match fs::read(&rest[0]) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error reading {}: {e}", rest[0]);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rep = match unpack_vault_v2(&png, &passphrase) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = fs::write(&rest[1], &rep.payload) {
+                eprintln!("error writing {}: {e}", rest[1]);
+                return ExitCode::FAILURE;
+            }
+            eprintln!(
+                "vault-unpacked out_bytes={} rs_bytes_corrected={} encrypted={} sha256={}",
+                rep.payload.len(),
+                rep.bytes_corrected,
+                rep.encrypted,
+                rep.sha256_hex
+            );
+            ExitCode::SUCCESS
+        }
+        "stego-hide" => {
+            let mut message: Option<String> = None;
+            let mut passphrase = String::new();
+            let mut rest: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--message" => {
+                        i += 1;
+                        message = args.get(i).cloned();
+                    }
+                    "--passphrase" => {
+                        i += 1;
+                        passphrase = args.get(i).cloned().unwrap_or_default();
+                    }
+                    _ => rest.push(args[i].clone()),
+                }
+                i += 1;
+            }
+            let Some(msg) = message else {
+                eprintln!("--message is required");
+                return ExitCode::from(2);
+            };
+            if rest.len() != 2 {
+                usage(&prog);
+                return ExitCode::from(2);
+            }
+            let cover = match fs::read(&rest[0]) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error reading {}: {e}", rest[0]);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let out = match stego_embed_png(&cover, &msg, &passphrase) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = fs::write(&rest[1], &out) {
+                eprintln!("error writing {}: {e}", rest[1]);
+                return ExitCode::FAILURE;
+            }
+            eprintln!(
+                "stego-hidden msg_bytes={} out_bytes={} encrypted={}",
+                msg.len(),
+                out.len(),
+                !passphrase.is_empty()
+            );
+            ExitCode::SUCCESS
+        }
+        "stego-read" => {
+            let mut passphrase = String::new();
+            let mut rest: Vec<String> = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--passphrase" {
+                    i += 1;
+                    passphrase = args.get(i).cloned().unwrap_or_default();
+                } else {
+                    rest.push(args[i].clone());
+                }
+                i += 1;
+            }
+            if rest.len() != 1 {
+                usage(&prog);
+                return ExitCode::from(2);
+            }
+            let stego = match fs::read(&rest[0]) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error reading {}: {e}", rest[0]);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let rep = match stego_extract_png(&stego, &passphrase) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            println!("{}", rep.message);
+            eprintln!(
+                "stego-verified bytes={} capacity={} encrypted={}",
+                rep.bytes_hidden, rep.capacity_bytes, rep.encrypted
+            );
             ExitCode::SUCCESS
         }
         _ => {

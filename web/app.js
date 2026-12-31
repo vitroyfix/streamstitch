@@ -13,8 +13,18 @@ const state = {
   healedTimeline: null,
   healedMp4Bytes: null,
   healedMp4Url: null,
-  carrierPngBytes: null,
-  carrierPngUrl: null,
+  vaultSourceBytes: null,
+  vaultRgb: null,
+  vaultWidth: 0,
+  vaultHeight: 0,
+  vaultPngBytes: null,
+  vaultScribbledPixels: 0,
+  vaultDrawing: false,
+  stegoCoverPng: null,
+  stegoCoverUrl: null,
+  stegoOutPng: null,
+  stegoOutUrl: null,
+  stegoDiffUrl: null,
   scopeMode: "input", // "input" | "healed" | "overlay"
   hoverX: null,
   drawnPoints: [],
@@ -371,7 +381,7 @@ function drawScope() {
 function updateButtons() {
   const hasInput = Boolean(state.wasm && state.inputBytes);
   const hasHealed = Boolean(state.healedBytes);
-  const hasCarrier = Boolean(state.carrierPngBytes);
+  const hasVault = Boolean(state.vaultRgb);
 
   $("btn-heal").disabled = !hasInput;
   $("btn-chaos-0p6s").disabled = !hasInput;
@@ -379,13 +389,145 @@ function updateButtons() {
   $("btn-chaos-drop").disabled = !hasInput;
   $("btn-reset-input").disabled = !hasInput;
   $("btn-export-json").disabled = !hasInput;
-  $("btn-pack-png").disabled = !hasInput;
+  $("btn-vault-pack").disabled = !hasInput;
 
   $("btn-download-ts").disabled = !hasHealed;
   $("btn-download-mp4").disabled = !state.healedMp4Bytes;
   $("btn-sync-play").disabled = !(state.inputMp4Url && state.healedMp4Url);
-  $("btn-verify-png").disabled = !hasCarrier;
-  $("btn-download-png").disabled = !hasCarrier;
+
+  $("btn-vault-burst").disabled = !hasVault;
+  $("btn-vault-recover").disabled = !hasVault;
+  $("btn-vault-download").disabled = !hasVault;
+
+  $("btn-stego-hide").disabled = !(state.wasm && state.stegoCoverPng);
+  $("btn-stego-extract").disabled = !(state.wasm && state.stegoOutPng);
+}
+
+function renderVaultCanvas() {
+  const canvas = $("vault-canvas");
+  if (!state.vaultRgb) {
+    canvas.hidden = true;
+    $("vault-placeholder").hidden = false;
+    return;
+  }
+  canvas.hidden = false;
+  $("vault-placeholder").hidden = true;
+  canvas.width = state.vaultWidth;
+  canvas.height = state.vaultHeight;
+  const ctx = canvas.getContext("2d");
+  const imgData = ctx.createImageData(state.vaultWidth, state.vaultHeight);
+  const rgba = imgData.data;
+  const rgb = state.vaultRgb;
+  for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
+    rgba[j] = rgb[i];
+    rgba[j + 1] = rgb[i + 1];
+    rgba[j + 2] = rgb[i + 2];
+    rgba[j + 3] = 255;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function scribbleVaultAt(clientX, clientY) {
+  if (!state.vaultRgb) return;
+  const canvas = $("vault-canvas");
+  const rect = canvas.getBoundingClientRect();
+  const px = Math.floor(((clientX - rect.left) / rect.width) * state.vaultWidth);
+  const py = Math.floor(((clientY - rect.top) / rect.height) * state.vaultHeight);
+  if (px < 0 || py < 0 || px >= state.vaultWidth || py >= state.vaultHeight) return;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const x = px + dx;
+      const y = py + dy;
+      if (x >= 0 && y >= 0 && x < state.vaultWidth && y < state.vaultHeight) {
+        const off = (y * state.vaultWidth + x) * 3;
+        state.vaultRgb[off] = 255;
+        state.vaultRgb[off + 1] = 32;
+        state.vaultRgb[off + 2] = 32;
+        state.vaultScribbledPixels += 1;
+      }
+    }
+  }
+  renderVaultCanvas();
+  $("vault-meta").innerHTML = `
+    <div style="color:var(--fault)">Corrupted ${state.vaultScribbledPixels} pixel writes on carrier frame</div>
+    <div>Click "Recover in WASM" to run GF(256) Reed-Solomon repair</div>
+  `;
+}
+
+function updateStegoDisplay() {
+  const img = $("stego-out-img");
+  const showDiff = $("toggle-stego-diff").checked;
+  if (!state.stegoOutUrl) {
+    img.hidden = true;
+    $("stego-out-placeholder").hidden = false;
+    return;
+  }
+  img.hidden = false;
+  $("stego-out-placeholder").hidden = true;
+  img.src = showDiff && state.stegoDiffUrl ? state.stegoDiffUrl : state.stegoOutUrl;
+  $("stego-out-caption").textContent = showDiff
+    ? "Amplified LSB diff (×255 — white pixels hold hidden bits)"
+    : "Stego frame (±1 LSB — invisible to human eye)";
+}
+
+function captureCoverFrame() {
+  if (!state.wasm) return;
+  const w = 320;
+  const h = 240;
+  const off = document.createElement("canvas");
+  off.width = w;
+  off.height = h;
+  const ctx = off.getContext("2d");
+
+  const vid = !$("video-after").hidden
+    ? $("video-after")
+    : !$("video-before").hidden
+      ? $("video-before")
+      : null;
+
+  if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
+    ctx.drawImage(vid, 0, 0, w, h);
+  } else {
+    // SMPTE-inspired broadcast test bars fallback
+    const bars = ["#c0c0c0", "#c0c000", "#00c0c0", "#00c000", "#c000c0", "#c00000", "#0000c0"];
+    const bw = w / bars.length;
+    bars.forEach((c, idx) => {
+      ctx.fillStyle = c;
+      ctx.fillRect(idx * bw, 0, Math.ceil(bw), h * 0.72);
+    });
+    const grad = ctx.createLinearGradient(0, h * 0.72, w, h);
+    grad.addColorStop(0, "#10151b");
+    grad.addColorStop(0.5, "#3a4c5e");
+    grad.addColorStop(1, "#e8ece4");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, h * 0.72, w, h * 0.28);
+  }
+
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const rgb = new Uint8Array(w * h * 3);
+  for (let i = 0, j = 0; j < rgba.length; i += 3, j += 4) {
+    rgb[i] = rgba[j];
+    rgb[i + 1] = rgba[j + 1];
+    rgb[i + 2] = rgba[j + 2];
+  }
+  const png = state.wasm.pngEncodeRgb(rgb, w, h);
+  revokeUrl(state.stegoCoverUrl);
+  state.stegoCoverPng = png;
+  state.stegoCoverUrl = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+  $("stego-orig-img").src = state.stegoCoverUrl;
+  $("stego-orig-img").hidden = false;
+  $("stego-orig-placeholder").hidden = true;
+
+  state.stegoOutPng = null;
+  revokeUrl(state.stegoOutUrl);
+  revokeUrl(state.stegoDiffUrl);
+  state.stegoOutUrl = null;
+  state.stegoDiffUrl = null;
+  updateStegoDisplay();
+  $("stego-meta").innerHTML = `
+    <div>Cover frame ready: ${w}×${h} RGB PNG (${fmtBytes(png.length)}) · LSB capacity: ${fmtBytes(Math.floor((w * h * 3) / 8))}</div>
+  `;
+  updateButtons();
 }
 
 function loadBytesIntoStudio(bytes, name, { keepOriginal = false } = {}) {
@@ -622,46 +764,139 @@ function wireEvents() {
     );
   });
 
-  $("btn-pack-png").addEventListener("click", () => {
-    const src = state.healedBytes || state.inputBytes;
+  $("btn-vault-pack").addEventListener("click", () => {
+    const full = state.healedBytes || state.inputBytes;
+    // Cap demo carrier slice to 64 KB if user drops a huge multi-MB clip so scribble stays snappy
+    const src = full.length > 64 * 1024 ? full.subarray(0, 64 * 1024) : full;
+    const pass = $("vault-pass").value;
     const t0 = performance.now();
-    const png = state.wasm.pngPack(src, 320);
+    const png = state.wasm.vaultPack(src, pass, 220);
+    const decoded = state.wasm.pngDecodeRgb(png);
     const elapsed = (performance.now() - t0).toFixed(1);
-    revokeUrl(state.carrierPngUrl);
-    state.carrierPngBytes = png;
-    state.carrierPngUrl = URL.createObjectURL(new Blob([png], { type: "image/png" }));
-    $("carrier-preview").innerHTML = `<img src="${state.carrierPngUrl}" alt="TIKTIKPX PNG carrier frame" />`;
-    $("carrier-meta").innerHTML = `
-      <div>Packed ${fmtBytes(src.length)} → ${fmtBytes(png.length)} PNG in ${elapsed} ms</div>
-      <div>Exact pixel codec (no canvas color management)</div>
+
+    state.vaultSourceBytes = src.slice();
+    state.vaultPngBytes = png;
+    state.vaultRgb = decoded.pixels;
+    state.vaultWidth = decoded.width;
+    state.vaultHeight = decoded.height;
+    state.vaultScribbledPixels = 0;
+    renderVaultCanvas();
+    $("vault-meta").innerHTML = `
+      <div>Packed ${fmtBytes(src.length)} → ${decoded.width}×${decoded.height} RS PNG (${fmtBytes(png.length)}) in ${elapsed} ms</div>
+      <div>${pass ? "Encrypted (ChaCha20 + HMAC-SHA256)" : "Integrity-protected (SHA-256)"} · Draw on image to corrupt pixels</div>
     `;
     updateButtons();
   });
 
-  $("btn-verify-png").addEventListener("click", () => {
-    const expected = state.healedBytes || state.inputBytes;
-    const t0 = performance.now();
-    const unpacked = state.wasm.pngUnpack(state.carrierPngBytes);
-    const elapsed = (performance.now() - t0).toFixed(1);
-    let exact = unpacked.length === expected.length;
-    if (exact) {
-      for (let i = 0; i < unpacked.length; i++) {
-        if (unpacked[i] !== expected[i]) {
-          exact = false;
-          break;
-        }
-      }
+  $("btn-vault-burst").addEventListener("click", () => {
+    if (!state.vaultRgb) return;
+    const mid = Math.floor(state.vaultRgb.length / 2);
+    for (let i = 0; i < 60 && mid + i < state.vaultRgb.length; i++) {
+      state.vaultRgb[mid + i] = i % 3 === 0 ? 255 : 24;
     }
-    $("carrier-meta").innerHTML = `
-      <div>Unpacked ${fmtBytes(unpacked.length)} in ${elapsed} ms</div>
-      <div style="color:${exact ? "var(--ok)" : "var(--fault)"}">${exact ? "VERIFIED: 100% byte-identical round trip" : "MISMATCH detected"}</div>
+    state.vaultScribbledPixels += 20;
+    renderVaultCanvas();
+    $("vault-meta").innerHTML = `
+      <div style="color:var(--fault)">Injected 60-byte contiguous pixel burst (${state.vaultScribbledPixels} corrupted pixels total)</div>
+      <div>Click "Recover in WASM" to heal via Reed-Solomon</div>
     `;
-    showToast(exact ? "PNG carrier verified byte-identical" : "PNG carrier mismatch");
   });
 
-  $("btn-download-png").addEventListener("click", () => {
-    triggerDownload(state.carrierPngBytes, "streamstitch-carrier.png", "image/png");
+  $("btn-vault-recover").addEventListener("click", () => {
+    if (!state.vaultRgb) return;
+    const pass = $("vault-pass").value;
+    const t0 = performance.now();
+    try {
+      const damagedPng = state.wasm.pngEncodeRgb(
+        state.vaultRgb,
+        state.vaultWidth,
+        state.vaultHeight,
+      );
+      const rep = state.wasm.vaultUnpack(damagedPng, pass);
+      const elapsed = (performance.now() - t0).toFixed(1);
+      let exact = rep.payload.length === state.vaultSourceBytes.length;
+      if (exact) {
+        for (let i = 0; i < rep.payload.length; i++) {
+          if (rep.payload[i] !== state.vaultSourceBytes[i]) {
+            exact = false;
+            break;
+          }
+        }
+      }
+      $("vault-meta").innerHTML = `
+        <div style="color:var(--ok)">RECOVERED in ${elapsed} ms · RS corrected <strong>${rep.bytesCorrected}</strong> corrupted bytes · ${exact ? "100% byte-identical" : "mismatch"}</div>
+        <div>SHA-256: ${rep.sha256.slice(0, 24)}… · ${rep.encrypted ? "HMAC-SHA256 verified" : "SHA-256 verified"}</div>
+      `;
+      showToast(`Reed-Solomon repaired ${rep.bytesCorrected} bytes`);
+    } catch (err) {
+      $("vault-meta").innerHTML = `<div style="color:var(--fault)">Recovery failed: ${err.message}</div>`;
+      showToast(err.message);
+    }
   });
+
+  $("btn-vault-download").addEventListener("click", () => {
+    if (!state.vaultRgb) return;
+    const png = state.wasm.pngEncodeRgb(state.vaultRgb, state.vaultWidth, state.vaultHeight);
+    triggerDownload(png, "pixelvault-v2.png", "image/png");
+  });
+
+  const vCanvas = $("vault-canvas");
+  vCanvas.addEventListener("pointerdown", (e) => {
+    state.vaultDrawing = true;
+    scribbleVaultAt(e.clientX, e.clientY);
+  });
+  vCanvas.addEventListener("pointermove", (e) => {
+    if (state.vaultDrawing) scribbleVaultAt(e.clientX, e.clientY);
+  });
+  window.addEventListener("pointerup", () => {
+    state.vaultDrawing = false;
+  });
+
+  $("btn-stego-capture").addEventListener("click", captureCoverFrame);
+
+  $("btn-stego-hide").addEventListener("click", () => {
+    if (!state.stegoCoverPng) return;
+    const msg = $("stego-message").value;
+    const pass = $("stego-pass").value;
+    const t0 = performance.now();
+    try {
+      const stegoPng = state.wasm.stegoEmbed(state.stegoCoverPng, msg, pass);
+      const diffPng = state.wasm.stegoDiff(state.stegoCoverPng, stegoPng);
+      const elapsed = (performance.now() - t0).toFixed(1);
+      revokeUrl(state.stegoOutUrl);
+      revokeUrl(state.stegoDiffUrl);
+      state.stegoOutPng = stegoPng;
+      state.stegoOutUrl = URL.createObjectURL(new Blob([stegoPng], { type: "image/png" }));
+      state.stegoDiffUrl = URL.createObjectURL(new Blob([diffPng], { type: "image/png" }));
+      updateStegoDisplay();
+      $("stego-meta").innerHTML = `
+        <div style="color:var(--ok)">Hid ${msg.length} chars invisibly in RGB LSBs in ${elapsed} ms (${pass ? "ChaCha20 + HMAC-SHA256" : "SHA-256"})</div>
+        <div>Toggle "Amplify pixel diff (×255)" to reveal modified bitplane</div>
+      `;
+      updateButtons();
+      showToast("Message hidden invisibly in frame pixels");
+    } catch (err) {
+      $("stego-meta").innerHTML = `<div style="color:var(--fault)">Hide failed: ${err.message}</div>`;
+    }
+  });
+
+  $("btn-stego-extract").addEventListener("click", () => {
+    if (!state.stegoOutPng) return;
+    const pass = $("stego-pass").value;
+    try {
+      const rep = state.wasm.stegoExtract(state.stegoOutPng, pass);
+      $("stego-meta").innerHTML = `
+        <div style="color:var(--ok)">VERIFIED (${rep.encrypted ? "HMAC-SHA256 + ChaCha20" : "SHA-256"}): "${rep.message}"</div>
+        <div>Used ${rep.bytes_hidden} B of ${fmtBytes(rep.capacity_bytes)} LSB frame capacity</div>
+      `;
+      showToast("Hidden message extracted & verified");
+    } catch (err) {
+      $("stego-meta").innerHTML = `<div style="color:var(--fault)">Extraction failed: ${err.message}</div>`;
+      showToast(err.message);
+    }
+  });
+
+  $("toggle-stego-diff").addEventListener("change", updateStegoDisplay);
 
   for (const id of ["toggle-video", "toggle-audio", "toggle-pcr"]) {
     $(id).addEventListener("change", drawScope);

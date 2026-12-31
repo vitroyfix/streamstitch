@@ -565,6 +565,81 @@ th.num {
   image-rendering: pixelated;
 }
 
+.vault-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+@media (max-width: 980px) {
+  .vault-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.field-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.text-input {
+  flex: 1;
+  min-width: 150px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.text-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.interactive-canvas {
+  max-width: 100%;
+  max-height: 220px;
+  image-rendering: pixelated;
+  cursor: crosshair;
+  border: 1px solid #2b3644;
+  border-radius: 2px;
+}
+
+.stego-views {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.stego-tile {
+  background: #10151b;
+  border-radius: 3px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-height: 150px;
+  justify-content: center;
+}
+
+.stego-tile img {
+  max-width: 100%;
+  max-height: 180px;
+  display: block;
+}
+
+.stego-caption {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #8b99a8;
+}
+
 .status-toast {
   position: fixed;
   right: 20px;

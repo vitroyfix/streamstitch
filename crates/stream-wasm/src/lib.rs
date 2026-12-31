@@ -6,8 +6,10 @@
 use std::fmt::Write as _;
 
 use stream_core::{
-    audit_mpegts, fix_timestamps, inject_faults, inspect_timeline, pack_carrier, remux_ts_to_mp4,
-    repair_and_remux_mp4, unpack_carrier, wrap33, ChaosFault, TsFixer, JUMP_THRESHOLD,
+    audit_mpegts, decode_png_rgb, encode_png_rgb, fix_timestamps, inject_faults, inspect_timeline,
+    pack_carrier, pack_vault_v2, remux_ts_to_mp4, repair_and_remux_mp4, stego_diff_png,
+    stego_embed_png, stego_extract_png, unpack_carrier, unpack_vault_v2, wrap33, ChaosFault,
+    RgbImage, TsFixer, JUMP_THRESHOLD,
 };
 use wasm_bindgen::prelude::*;
 
@@ -287,7 +289,26 @@ use std::cell::RefCell;
 
 thread_local! {
     static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static META_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static ERROR_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn set_result(bytes: Vec<u8>) -> i32 {
@@ -419,6 +440,139 @@ pub unsafe extern "C" fn wasm_png_pack(ptr: *const u8, len: usize, width: u32) -
 pub unsafe extern "C" fn wasm_png_unpack(ptr: *const u8, len: usize) -> i32 {
     match unpack_carrier(slice_from_raw(ptr, len)) {
         Ok(ts) => set_result(ts),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_meta_ptr() -> *const u8 {
+    META_BUF.with(|b| b.borrow().as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_meta_len() -> usize {
+    META_BUF.with(|b| b.borrow().len())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_png_encode_rgb(
+    ptr: *const u8,
+    len: usize,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let pixels = slice_from_raw(ptr, len).to_vec();
+    match encode_png_rgb(&RgbImage {
+        width,
+        height,
+        pixels,
+    }) {
+        Ok(png) => set_result(png),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_png_decode_rgb(ptr: *const u8, len: usize) -> i32 {
+    match decode_png_rgb(slice_from_raw(ptr, len)) {
+        Ok(img) => {
+            let meta = format!("{{\"width\":{},\"height\":{}}}", img.width, img.height);
+            META_BUF.with(|b| *b.borrow_mut() = meta.into_bytes());
+            set_result(img.pixels)
+        }
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vault_pack(
+    ptr: *const u8,
+    len: usize,
+    pass_ptr: *const u8,
+    pass_len: usize,
+    width: u32,
+) -> i32 {
+    let pass = std::str::from_utf8(slice_from_raw(pass_ptr, pass_len)).unwrap_or("");
+    match pack_vault_v2(slice_from_raw(ptr, len), pass, width) {
+        Ok(png) => set_result(png),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_vault_unpack(
+    ptr: *const u8,
+    len: usize,
+    pass_ptr: *const u8,
+    pass_len: usize,
+) -> i32 {
+    let pass = std::str::from_utf8(slice_from_raw(pass_ptr, pass_len)).unwrap_or("");
+    match unpack_vault_v2(slice_from_raw(ptr, len), pass) {
+        Ok(rep) => {
+            let meta = format!(
+                "{{\"bytes_corrected\":{},\"encrypted\":{},\"sha256\":\"{}\"}}",
+                rep.bytes_corrected, rep.encrypted, rep.sha256_hex
+            );
+            META_BUF.with(|b| *b.borrow_mut() = meta.into_bytes());
+            set_result(rep.payload)
+        }
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stego_embed(
+    png_ptr: *const u8,
+    png_len: usize,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    pass_ptr: *const u8,
+    pass_len: usize,
+) -> i32 {
+    let msg = match std::str::from_utf8(slice_from_raw(msg_ptr, msg_len)) {
+        Ok(s) => s,
+        Err(_) => return set_error("message is not valid UTF-8"),
+    };
+    let pass = std::str::from_utf8(slice_from_raw(pass_ptr, pass_len)).unwrap_or("");
+    match stego_embed_png(slice_from_raw(png_ptr, png_len), msg, pass) {
+        Ok(png) => set_result(png),
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stego_extract(
+    png_ptr: *const u8,
+    png_len: usize,
+    pass_ptr: *const u8,
+    pass_len: usize,
+) -> i32 {
+    let pass = std::str::from_utf8(slice_from_raw(pass_ptr, pass_len)).unwrap_or("");
+    match stego_extract_png(slice_from_raw(png_ptr, png_len), pass) {
+        Ok(rep) => {
+            let json = format!(
+                "{{\"message\":\"{}\",\"encrypted\":{},\"authenticated\":{},\"bytes_hidden\":{},\"capacity_bytes\":{}}}",
+                json_escape(&rep.message),
+                rep.encrypted,
+                rep.authenticated,
+                rep.bytes_hidden,
+                rep.capacity_bytes
+            );
+            set_result(json.into_bytes())
+        }
+        Err(e) => set_error(e.to_string()),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wasm_stego_diff(
+    a_ptr: *const u8,
+    a_len: usize,
+    b_ptr: *const u8,
+    b_len: usize,
+) -> i32 {
+    match stego_diff_png(slice_from_raw(a_ptr, a_len), slice_from_raw(b_ptr, b_len)) {
+        Ok(png) => set_result(png),
         Err(e) => set_error(e.to_string()),
     }
 }
