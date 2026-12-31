@@ -6,6 +6,7 @@ members = [
     "inspect/rust",
     "repair/rust",
     "encode/rust",
+    "chaos/rust",
 ]
 
 [workspace.package]

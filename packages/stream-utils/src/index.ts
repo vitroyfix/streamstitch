@@ -834,6 +834,488 @@ export function fixTimestamps(data: Uint8Array): Uint8Array {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// StreamChaos: deterministic MPEG-TS fault injector
+// ---------------------------------------------------------------------------
+
+export type ChaosFault =
+  | { kind: "jump"; atPacket: number; deltaTicks: number; pid?: number }
+  | { kind: "rollover"; atPacket: number; leadTicks: number }
+  | { kind: "drop_packets"; atPacket: number; count: number; pid?: number }
+  | { kind: "corrupt_continuity"; atPacket: number; delta: number; pid?: number }
+  | { kind: "drop_pcr"; atPacket: number; count: number; pid?: number }
+  | { kind: "av_skew"; atPacket: number; pid: number; deltaTicks: number };
+
+function shiftPacketTimestamps(buf: Uint8Array, base: number, deltaTicks: number): void {
+  const packetEnd = base + TS_PACKET_SIZE;
+  const pusi = (buf[base + 1]! >> 6) & 0x01;
+  if (pusi) {
+    const payload = payloadOffset(buf, base);
+    if (payload !== null && payload < packetEnd) {
+      const parsed = parsePesTimestamps(buf, payload, packetEnd);
+      if (parsed !== null) {
+        if (parsed.pts !== null && parsed.ptsOff !== null) {
+          writePts(
+            buf,
+            parsed.ptsOff,
+            mod33(parsed.pts + deltaTicks),
+            (buf[parsed.ptsOff]! >> 4) & 0xf,
+          );
+        }
+        if (parsed.dts !== null && parsed.dtsOff !== null) {
+          writePts(
+            buf,
+            parsed.dtsOff,
+            mod33(parsed.dts + deltaTicks),
+            (buf[parsed.dtsOff]! >> 4) & 0xf,
+          );
+        }
+      }
+    }
+  }
+  const pOff = pcrOffset(buf, base);
+  if (pOff !== null && pOff + 6 <= packetEnd) {
+    const pcrBase = readPcrBase(buf, pOff);
+    writePcrBase(buf, pOff, mod33(pcrBase + deltaTicks));
+  }
+}
+
+function applyJump(
+  buf: Uint8Array,
+  atPacket: number,
+  deltaTicks: number,
+  pidFilter?: number,
+): void {
+  const nPackets = Math.floor(buf.length / TS_PACKET_SIZE);
+  for (let idx = Math.max(0, atPacket); idx < nPackets; idx++) {
+    const base = idx * TS_PACKET_SIZE;
+    if (buf[base] !== 0x47) continue;
+    const pid = ((buf[base + 1]! & 0x1f) << 8) | buf[base + 2]!;
+    if (pidFilter !== undefined && pid !== pidFilter) continue;
+    shiftPacketTimestamps(buf, base, deltaTicks);
+  }
+}
+
+/** Apply a sequence of deterministic MPEG-TS faults in order. */
+export function injectFaults(data: Uint8Array, faults: ChaosFault[]): Uint8Array {
+  let buf = new Uint8Array(data);
+  for (const fault of faults) {
+    if (fault.kind === "jump") {
+      applyJump(buf, fault.atPacket, fault.deltaTicks, fault.pid);
+    } else if (fault.kind === "av_skew") {
+      applyJump(buf, fault.atPacket, fault.deltaTicks, fault.pid);
+    } else if (fault.kind === "rollover") {
+      const nPackets = Math.floor(buf.length / TS_PACKET_SIZE);
+      let anchor: number | null = null;
+      for (let idx = Math.max(0, fault.atPacket); idx < nPackets; idx++) {
+        const base = idx * TS_PACKET_SIZE;
+        if (buf[base] !== 0x47) continue;
+        if (((buf[base + 1]! >> 6) & 0x01) === 0) continue;
+        const payload = payloadOffset(buf, base);
+        if (payload === null || payload >= base + TS_PACKET_SIZE) continue;
+        const parsed = parsePesTimestamps(buf, payload, base + TS_PACKET_SIZE);
+        if (parsed !== null) {
+          anchor = parsed.timeline;
+          break;
+        }
+      }
+      if (anchor !== null) {
+        const target = mod33(PTS_MOD - mod33(fault.leadTicks));
+        const shift = mod33(target - anchor);
+        applyJump(buf, 0, shift);
+      }
+    } else if (fault.kind === "drop_packets") {
+      if (fault.count <= 0) continue;
+      const nPackets = Math.floor(buf.length / TS_PACKET_SIZE);
+      const kept: Uint8Array[] = [];
+      let dropped = 0;
+      for (let idx = 0; idx < nPackets; idx++) {
+        const base = idx * TS_PACKET_SIZE;
+        const pkt = buf.subarray(base, base + TS_PACKET_SIZE);
+        if (idx >= fault.atPacket && dropped < fault.count && pkt[0] === 0x47) {
+          const pid = ((pkt[1]! & 0x1f) << 8) | pkt[2]!;
+          if (fault.pid === undefined || pid === fault.pid) {
+            dropped += 1;
+            continue;
+          }
+        }
+        kept.push(pkt);
+      }
+      const tail = buf.subarray(nPackets * TS_PACKET_SIZE);
+      const out = new Uint8Array(kept.length * TS_PACKET_SIZE + tail.length);
+      for (let i = 0; i < kept.length; i++) {
+        out.set(kept[i]!, i * TS_PACKET_SIZE);
+      }
+      out.set(tail, kept.length * TS_PACKET_SIZE);
+      buf = out;
+    } else if (fault.kind === "corrupt_continuity") {
+      const nPackets = Math.floor(buf.length / TS_PACKET_SIZE);
+      for (let idx = Math.max(0, fault.atPacket); idx < nPackets; idx++) {
+        const base = idx * TS_PACKET_SIZE;
+        if (buf[base] !== 0x47) continue;
+        const pid = ((buf[base + 1]! & 0x1f) << 8) | buf[base + 2]!;
+        if (fault.pid !== undefined && pid !== fault.pid) continue;
+        const cc = buf[base + 3]! & 0x0f;
+        const nextCc = (((cc + fault.delta) % 16) + 16) % 16;
+        buf[base + 3] = (buf[base + 3]! & 0xf0) | nextCc;
+      }
+    } else if (fault.kind === "drop_pcr") {
+      if (fault.count <= 0) continue;
+      const nPackets = Math.floor(buf.length / TS_PACKET_SIZE);
+      let cleared = 0;
+      for (let idx = Math.max(0, fault.atPacket); idx < nPackets; idx++) {
+        if (cleared >= fault.count) break;
+        const base = idx * TS_PACKET_SIZE;
+        if (buf[base] !== 0x47) continue;
+        const pid = ((buf[base + 1]! & 0x1f) << 8) | buf[base + 2]!;
+        if (fault.pid !== undefined && pid !== fault.pid) continue;
+        if (pcrOffset(buf, base) !== null) {
+          buf[base + 5] = buf[base + 5]! & ~0x10;
+          cleared += 1;
+        }
+      }
+    }
+  }
+  return buf;
+}
+
+// ---------------------------------------------------------------------------
+// StreamLens: forensic MPEG-TS container auditor & CI contract gate
+// ---------------------------------------------------------------------------
+
+export type PidRole =
+  | "video"
+  | "audio"
+  | "audio_ac3"
+  | "subtitle_or_private"
+  | "psi"
+  | "null"
+  | "other";
+
+export interface PidAudit {
+  pid: number;
+  role: PidRole;
+  packets: number;
+  pesSamples: number;
+  pcrSamples: number;
+  typicalStepTicks: number | null;
+  jumps: number;
+  pcrJumps: number;
+  continuityErrors: number;
+  estimatedDroppedPackets: number;
+}
+
+export interface AuditFinding {
+  kind: "forward_jump" | "backward_jump" | "pcr_jump" | "continuity_gap";
+  packetIndex: number;
+  pid: number;
+  deltaTicks?: number;
+  missingSec?: number;
+  expectedCc?: number;
+  actualCc?: number;
+  estimatedDropped?: number;
+}
+
+export interface AuditReport {
+  packets: number;
+  clockHz: number;
+  pids: PidAudit[];
+  jumpCount: number;
+  pcrJumpCount: number;
+  continuityErrorCount: number;
+  estimatedDroppedPackets: number;
+  initialAvSkewMs: number | null;
+  finalAvSkewMs: number | null;
+  maxAvSkewMs: number | null;
+  avSkewDriftMs: number | null;
+  maxPcrDriftMs: number | null;
+  findings: AuditFinding[];
+  verdict: "clean" | "anomalies_detected";
+}
+
+export interface AuditPolicy {
+  maxJumps?: number;
+  maxPcrJumps?: number;
+  maxContinuityErrors?: number;
+  maxAvSkewMs?: number;
+  maxAvSkewDriftMs?: number;
+  maxPcrDriftMs?: number;
+}
+
+function classifyRole(streamId: number, pid: number, ac3Pids: Set<number>): PidRole {
+  if (streamId >= VIDEO_STREAM_ID_MIN && streamId <= VIDEO_STREAM_ID_MAX) return "video";
+  if (streamId >= AUDIO_STREAM_ID_MIN && streamId <= AUDIO_STREAM_ID_MAX) return "audio";
+  if (streamId === PRIVATE_STREAM_1 && ac3Pids.has(pid)) return "audio_ac3";
+  return "subtitle_or_private";
+}
+
+/** Run a forensic container audit on an MPEG-TS buffer. */
+export function auditMpegTs(data: Uint8Array): AuditReport {
+  const nPackets = Math.floor(data.length / TS_PACKET_SIZE);
+  const pidMap = new Map<number, PidAudit>();
+  const recentSteps = new Map<number, number[]>();
+  const prevTs = new Map<number, number>();
+  const prevPcr = new Map<number, number>();
+  const prevCc = new Map<number, number>();
+  const pmtPids = new Set<number>();
+  const ac3Pids = new Set<number>();
+  const findings: AuditFinding[] = [];
+
+  let lastPcrGlobal: number | null = null;
+  let maxPcrDriftTicks: number | null = null;
+  let primaryVideoPid: number | null = null;
+  let primaryAudioPid: number | null = null;
+  let lastVideoTs: number | null = null;
+  let lastAudioTs: number | null = null;
+  let initialAvSkewMs: number | null = null;
+  let finalAvSkewMs: number | null = null;
+  let maxAvSkewMs: number | null = null;
+
+  for (let idx = 0; idx < nPackets; idx++) {
+    const base = idx * TS_PACKET_SIZE;
+    if (data[base] !== 0x47) continue;
+    const pid = ((data[base + 1]! & 0x1f) << 8) | data[base + 2]!;
+    const pusi = (data[base + 1]! >> 6) & 0x01;
+    const afc = (data[base + 3]! >> 4) & 0x03;
+    const cc = data[base + 3]! & 0x0f;
+    const packetEnd = base + TS_PACKET_SIZE;
+
+    let entry = pidMap.get(pid);
+    if (entry === undefined) {
+      entry = {
+        pid,
+        role: pid === TS_NULL_PID ? "null" : pid === 0x0000 ? "psi" : "other",
+        packets: 0,
+        pesSamples: 0,
+        pcrSamples: 0,
+        typicalStepTicks: null,
+        jumps: 0,
+        pcrJumps: 0,
+        continuityErrors: 0,
+        estimatedDroppedPackets: 0,
+      };
+      pidMap.set(pid, entry);
+    }
+    entry.packets += 1;
+
+    const discontinuity =
+      (afc === 2 || afc === 3) && data[base + 4]! >= 1 && (data[base + 5]! & 0x80) !== 0;
+    if (pid !== TS_NULL_PID) {
+      if (afc === 1 || afc === 3) {
+        const prev = prevCc.get(pid);
+        if (prev !== undefined && !discontinuity && cc !== prev && cc !== ((prev + 1) & 0x0f)) {
+          const expectedCc = (prev + 1) & 0x0f;
+          const dropped = (cc - expectedCc) & 0x0f;
+          entry.continuityErrors += 1;
+          entry.estimatedDroppedPackets += dropped;
+          findings.push({
+            kind: "continuity_gap",
+            packetIndex: idx,
+            pid,
+            expectedCc,
+            actualCc: cc,
+            estimatedDropped: dropped,
+          });
+        }
+        prevCc.set(pid, cc);
+      } else if (discontinuity) {
+        prevCc.delete(pid);
+      }
+    }
+
+    const pOff = pcrOffset(data, base);
+    if (pOff !== null && pOff + 6 <= packetEnd) {
+      const pcrBase = readPcrBase(data, pOff);
+      entry.pcrSamples += 1;
+      const prev = prevPcr.get(pid);
+      if (prev !== undefined) {
+        const delta = signedDelta(prev, pcrBase);
+        if (!discontinuity && Math.abs(delta) > JUMP_THRESHOLD) {
+          entry.pcrJumps += 1;
+          findings.push({
+            kind: "pcr_jump",
+            packetIndex: idx,
+            pid,
+            deltaTicks: delta,
+            missingSec: delta / 90_000,
+          });
+        }
+      }
+      prevPcr.set(pid, pcrBase);
+      lastPcrGlobal = pcrBase;
+    }
+
+    if (pusi) {
+      const payload = payloadOffset(data, base);
+      if (payload !== null && payload < packetEnd) {
+        if (pid === 0x0000) {
+          parsePatSection(data, payload, packetEnd, pmtPids);
+        } else if (pmtPids.has(pid)) {
+          entry.role = "psi";
+          parsePmtSection(data, payload, packetEnd, ac3Pids);
+        } else {
+          const parsed = parsePesTimestamps(data, payload, packetEnd);
+          if (parsed !== null) {
+            const role = classifyRole(data[payload + 3]!, pid, ac3Pids);
+            entry.role = role;
+            entry.pesSamples += 1;
+
+            if (lastPcrGlobal !== null) {
+              const drift = Math.abs(signedDelta(lastPcrGlobal, parsed.timeline));
+              if (maxPcrDriftTicks === null || drift > maxPcrDriftTicks) {
+                maxPcrDriftTicks = drift;
+              }
+            }
+
+            if (role === "video" || role === "audio" || role === "audio_ac3") {
+              const prev = prevTs.get(pid);
+              if (prev !== undefined) {
+                const stepSigned = signedDelta(prev, parsed.timeline);
+                const samples = recentSteps.get(pid);
+                let typOpt: number | null = null;
+                if (samples !== undefined && samples.length > 0) {
+                  typOpt = median(samples);
+                } else {
+                  const others: number[] = [];
+                  for (const v of recentSteps.values()) {
+                    if (v.length > 0) others.push(median(v));
+                  }
+                  if (others.length > 0) typOpt = median(others);
+                }
+                const jumped =
+                  typOpt !== null
+                    ? stepSigned > typOpt + JUMP_THRESHOLD || stepSigned < -JUMP_THRESHOLD
+                    : stepSigned < -JUMP_THRESHOLD;
+                if (jumped) {
+                  entry.jumps += 1;
+                  const excess = stepSigned - (typOpt ?? 0);
+                  findings.push({
+                    kind: stepSigned > 0 ? "forward_jump" : "backward_jump",
+                    packetIndex: idx,
+                    pid,
+                    deltaTicks: stepSigned,
+                    missingSec: excess / 90_000,
+                  });
+                } else if (stepSigned > 0) {
+                  pushRecent(recentSteps, pid, stepSigned);
+                }
+              }
+              prevTs.set(pid, parsed.timeline);
+
+              if (role === "video") {
+                if (primaryVideoPid === null) primaryVideoPid = pid;
+                if (pid === primaryVideoPid) lastVideoTs = parsed.timeline;
+              } else {
+                if (primaryAudioPid === null) primaryAudioPid = pid;
+                if (pid === primaryAudioPid) lastAudioTs = parsed.timeline;
+              }
+
+              if (lastVideoTs !== null && lastAudioTs !== null) {
+                const skewMs = signedDelta(lastVideoTs, lastAudioTs) / 90.0;
+                if (initialAvSkewMs === null) initialAvSkewMs = skewMs;
+                finalAvSkewMs = skewMs;
+                const absMs = Math.abs(skewMs);
+                if (maxAvSkewMs === null || absMs > maxAvSkewMs) maxAvSkewMs = absMs;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const pids = [...pidMap.values()].sort((a, b) => a.pid - b.pid);
+  let jumpCount = 0;
+  let pcrJumpCount = 0;
+  let continuityErrorCount = 0;
+  let estimatedDroppedPackets = 0;
+  for (const p of pids) {
+    const samples = recentSteps.get(p.pid);
+    if (samples !== undefined && samples.length > 0) {
+      p.typicalStepTicks = median(samples);
+    }
+    jumpCount += p.jumps;
+    pcrJumpCount += p.pcrJumps;
+    continuityErrorCount += p.continuityErrors;
+    estimatedDroppedPackets += p.estimatedDroppedPackets;
+  }
+
+  const avSkewDriftMs =
+    initialAvSkewMs !== null && finalAvSkewMs !== null
+      ? Math.abs(finalAvSkewMs - initialAvSkewMs)
+      : null;
+  const maxPcrDriftMs = maxPcrDriftTicks !== null ? maxPcrDriftTicks / 90.0 : null;
+  const verdict =
+    jumpCount === 0 && pcrJumpCount === 0 && continuityErrorCount === 0
+      ? "clean"
+      : "anomalies_detected";
+
+  return {
+    packets: nPackets,
+    clockHz: 90_000,
+    pids,
+    jumpCount,
+    pcrJumpCount,
+    continuityErrorCount,
+    estimatedDroppedPackets,
+    initialAvSkewMs,
+    finalAvSkewMs,
+    maxAvSkewMs,
+    avSkewDriftMs,
+    maxPcrDriftMs,
+    findings,
+    verdict,
+  };
+}
+
+/** Evaluate an AuditReport against CI contract assertions; returns violation strings. */
+export function evaluateAuditPolicy(
+  report: AuditReport,
+  policy: AuditPolicy,
+): string[] {
+  const violations: string[] = [];
+  if (policy.maxJumps !== undefined && report.jumpCount > policy.maxJumps) {
+    violations.push(`jumpCount ${report.jumpCount} > maxJumps ${policy.maxJumps}`);
+  }
+  if (policy.maxPcrJumps !== undefined && report.pcrJumpCount > policy.maxPcrJumps) {
+    violations.push(`pcrJumpCount ${report.pcrJumpCount} > maxPcrJumps ${policy.maxPcrJumps}`);
+  }
+  if (
+    policy.maxContinuityErrors !== undefined &&
+    report.continuityErrorCount > policy.maxContinuityErrors
+  ) {
+    violations.push(
+      `continuityErrorCount ${report.continuityErrorCount} > maxContinuityErrors ${policy.maxContinuityErrors}`,
+    );
+  }
+  if (
+    policy.maxAvSkewMs !== undefined &&
+    report.maxAvSkewMs !== null &&
+    report.maxAvSkewMs > policy.maxAvSkewMs
+  ) {
+    violations.push(`maxAvSkewMs ${report.maxAvSkewMs.toFixed(3)} > ${policy.maxAvSkewMs.toFixed(3)}`);
+  }
+  if (
+    policy.maxAvSkewDriftMs !== undefined &&
+    report.avSkewDriftMs !== null &&
+    report.avSkewDriftMs > policy.maxAvSkewDriftMs
+  ) {
+    violations.push(
+      `avSkewDriftMs ${report.avSkewDriftMs.toFixed(3)} > ${policy.maxAvSkewDriftMs.toFixed(3)}`,
+    );
+  }
+  if (
+    policy.maxPcrDriftMs !== undefined &&
+    report.maxPcrDriftMs !== null &&
+    report.maxPcrDriftMs > policy.maxPcrDriftMs
+  ) {
+    violations.push(
+      `maxPcrDriftMs ${report.maxPcrDriftMs.toFixed(3)} > ${policy.maxPcrDriftMs.toFixed(3)}`,
+    );
+  }
+  return violations;
+}
+
 export {
   TS_PACKET_SIZE,
   PTS_MOD,

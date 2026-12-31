@@ -13,10 +13,13 @@ import {
   PTS_MOD,
   TS_PACKET_SIZE,
   TsFixer,
+  auditMpegTs,
   crc32,
   decodePng,
+  evaluateAuditPolicy,
   extractSegmentFromPixels,
   fixTimestamps,
+  injectFaults,
   pngToSegment,
   writeU32BE,
 } from "../src/index.ts";
@@ -836,6 +839,58 @@ describe("fixTimestamps (tsfix)", () => {
     const fixer = new TsFixer();
     fixer.push(raw);
     assert.equal(fixer.getStats().continuityErrors, 1);
+  });
+});
+
+describe("StreamChaos & StreamLens", () => {
+  it("injects faults, detects them forensically, and verifies repair", () => {
+    const packets: Uint8Array[] = [];
+    for (let i = 0; i < 10; i++) {
+      const vPts = 90_000 + i * 3600;
+      packets.push(
+        makePesPacket({
+          pid: 0x100,
+          continuity: i & 0x0f,
+          pts: vPts,
+          dts: vPts - 3000,
+          pcrBase: vPts - 3000,
+          streamId: 0xe0,
+        }),
+      );
+      packets.push(
+        makePesPacket({
+          pid: 0x101,
+          continuity: i & 0x0f,
+          pts: 90_000 + i * 1920,
+          streamId: 0xc0,
+        }),
+      );
+    }
+    const clean = concat(packets);
+    const rClean = auditMpegTs(clean);
+    assert.equal(rClean.verdict, "clean");
+    assert.deepEqual(
+      evaluateAuditPolicy(rClean, { maxJumps: 0, maxPcrJumps: 0, maxContinuityErrors: 0 }),
+      [],
+    );
+
+    const broken = injectFaults(clean, [
+      { kind: "jump", atPacket: 10, deltaTicks: 54_000 },
+      { kind: "drop_packets", atPacket: 14, count: 2, pid: 0x100 },
+    ]);
+    const rBroken = auditMpegTs(broken);
+    assert.equal(rBroken.verdict, "anomalies_detected");
+    assert.ok(rBroken.jumpCount >= 1);
+    assert.equal(rBroken.continuityErrorCount, 1);
+    assert.equal(rBroken.estimatedDroppedPackets, 2);
+    assert.ok(
+      evaluateAuditPolicy(rBroken, { maxJumps: 0, maxContinuityErrors: 0 }).length >= 2,
+    );
+
+    const healed = fixTimestamps(broken);
+    const rHealed = auditMpegTs(healed);
+    assert.equal(rHealed.jumpCount, 0);
+    assert.equal(rHealed.pcrJumpCount, 0);
   });
 });
 

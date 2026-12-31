@@ -1,0 +1,9 @@
+[package]
+name = "chaos-rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "StreamChaos MPEG-TS fault injector CLI (Rust port)"
+
+[dependencies]
+stream-core = { path = "../../crates/stream-core" }

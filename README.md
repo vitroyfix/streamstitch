@@ -23,10 +23,15 @@ MP4 stores a duration for every frame. When the DTS in an MPEG-TS stream jumps f
 
 ## Features
 
-### Inspect
+### Inspect & Audit (StreamLens)
 
 - `inspect/python/diag_pts.py` — walk an MPEG-TS file and report per-PID PES PTS/DTS steps and PCR samples; flag steps above 45000 ticks (0.5 s at 90 kHz). Optional `--json`.
 - `inspect/python/diag_out.py` — parse an MP4 `moov`/`stts` tree and report per-sample durations, modal duration, and outliers. Optional `--json` and `--ffprobe`.
+- `inspect/python/audit_stream.py` — forensic container integrity auditor and CI contract gate for MPEG-TS and MP4. Classifies PIDs via PAT/PMT, flags cadence-relative splices, continuity gaps (estimated dropped packets), PCR jumps/drift, A/V skew drift, and MP4 `stts` outliers. Supports `--strict`, `--max-jumps`, `--max-continuity-errors`, `--max-av-skew-drift-ms`, `--max-stts-outliers`, and `--json` (exit `0` on pass, `1` on violation).
+
+### Chaos Fault Injection (StreamChaos)
+
+- `chaos/python/inject_fault.py` — deterministic MPEG-TS fault injector for testing encoders, remuxers, and repair logic. Injects forward/backward timestamp jumps (`--jump`), natural 33-bit rollovers (`--rollover`), dropped packets (`--drop-packets`), continuity counter corruption (`--corrupt-cc`), stripped PCR flags (`--drop-pcr`), and single-PID A/V skew (`--av-skew`). Byte-identical across Python, TypeScript, and Rust.
 
 ### Repair
 
@@ -45,13 +50,15 @@ A **PNG carrier** is an MP4 whose video frames are PNGs that hold MPEG-TS segmen
 Package `@streamstitch/stream-utils` (Node 22.6+, no runtime dependencies) exports:
 
 - `fixTimestamps` / `TsFixer` — MPEG-TS jump repair (batch and constant-memory streaming, Python-compatible)
+- `injectFaults` — deterministic MPEG-TS fault injector (StreamChaos)
+- `auditMpegTs` / `evaluateAuditPolicy` — forensic container auditor and CI assertion gate (StreamLens)
 - `decodePng` — 8-bit RGB PNG decode (IDAT concat, bounded inflate, filters 0–4)
 - `pngToSegment` / `extractSegmentFromPixels` — PNG carrier → MPEG-TS segment (with payload and inflated-size caps)
 
 ### Rust
 
-- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix`, and PNG carrier codec
-- CLIs (built with `cargo build --workspace`): `inspect-rust`, `repair-rust`, `encode-rust`
+- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, and PNG carrier codec
+- CLIs (built with `cargo build --workspace`): `inspect-rust` (supports `--audit` + `--strict`), `repair-rust`, `encode-rust`, `chaos-rust`
 - `crates/stream-wasm` — thin `wasm-bindgen` wrapper; compiles natively, wasm32 build not yet verified
 
 `repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python PNG carrier frames byte for byte, and Python unpacks Rust-packed PNG carriers.
@@ -257,9 +264,10 @@ cargo test --workspace
 ## Repository layout
 
 ```text
-inspect/            timeline and output diagnostics   (python/, rust/)
+inspect/            timeline, MP4 diagnostics, StreamLens audit (python/, rust/)
 repair/             timestamp repair and remux        (python/, rust/)
 encode/             PNG carrier packing               (python/, rust/)
+chaos/              StreamChaos fault injector        (python/, rust/)
 packages/
   stream-utils/     @streamstitch/stream-utils (Node 22.6+, no runtime deps)
 crates/
@@ -314,6 +322,10 @@ Each item is ticked only once it runs and its tests pass.
 - [x] Rust PNG decoder: checked arithmetic on header-derived sizes; validate compression and filter bytes
 - [x] Test: natural 33-bit rollover on a healthy stream, in all three languages
 - [x] Streaming `TsFixer` state machine + continuity-counter tracking in Python, TypeScript and Rust
+
+**Chaos & Forensics (Phase 2)**
+- [x] StreamChaos fault injector (`chaos/python/inject_fault.py`, `chaos-rust`, TS `injectFaults`) — byte-identical across all three languages
+- [x] StreamLens forensic auditor & CI contract gate (`inspect/python/audit_stream.py`, `inspect-rust --audit`, TS `auditMpegTs` / `evaluateAuditPolicy`)
 
 ## Contributing
 

@@ -2,6 +2,8 @@
 //!
 //! No I/O and no external dependencies.
 
+pub mod audit;
+pub mod chaos;
 pub mod crc32;
 pub mod deflate;
 pub mod pcr;
@@ -9,6 +11,12 @@ pub mod pes;
 pub mod png;
 pub mod ts;
 pub mod tsfix;
+
+pub use audit::{
+    audit_mpegts, evaluate_policy, AuditFinding, AuditPolicy, AuditReport, AuditVerdict,
+    FindingKind, PidAudit, PidRole,
+};
+pub use chaos::{inject_faults, ChaosFault};
 
 pub use deflate::{
     gzip_compress, gzip_decompress, gzip_decompress_with_limit, zlib_compress, zlib_decompress,
