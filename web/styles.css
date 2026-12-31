@@ -724,40 +724,6 @@ input {
   background: var(--ok);
 }
 
-.segmented {
-  display: inline-flex;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 2px;
-}
-
-.segmented button {
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--muted);
-  padding: 4px 10px;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.segmented button:hover:not(:disabled) {
-  color: var(--ink);
-}
-
-.segmented button.active {
-  background: var(--accent);
-  color: #ffffff;
-}
-
-.segmented button:disabled {
-  opacity: 0.35;
-  cursor: not-allowed;
-}
-
 .zoom-controls {
   display: inline-flex;
   align-items: center;
@@ -803,7 +769,7 @@ input {
 .scope-canvas-wrap {
   position: relative;
   background: radial-gradient(ellipse at 50% 0%, rgba(59, 130, 246, 0.06), transparent 65%), var(--scope-bg);
-  height: 320px;
+  height: 260px;
   cursor: crosshair;
   user-select: none;
 }
@@ -812,7 +778,7 @@ input {
   cursor: grabbing;
 }
 
-#scope-canvas {
+.scope-canvas {
   width: 100%;
   height: 100%;
   display: block;
@@ -889,7 +855,34 @@ input {
   font-weight: 700;
 }
 
+.scope-live {
+  min-height: 32px;
+  padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--ok-ink);
+}
+
+.scope-live.frozen {
+  background: var(--fault-soft);
+  color: var(--fault-ink);
+  font-weight: 600;
+}
+
+.deck-grid {
+  scroll-margin-top: 120px; /* clear the sticky header */
+}
+
+.deck-grid.single {
+  grid-template-columns: 1fr;
+}
+
+.deck-grid.single .video-shell {
+  max-height: 460px;
+}
+
 .scope-footer {
+  min-height: 34px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1302,17 +1295,6 @@ th.num {
   max-width: 220px;
 }
 
-.carrier-preview {
-  background: var(--scope-bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  min-height: 200px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
-}
-
 .interactive-canvas {
   max-width: 100%;
   max-height: 260px;
@@ -1342,7 +1324,21 @@ th.num {
   min-height: 210px;
 }
 
-.stego-tile img {
+.frame-picker {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.frame-picker input {
+  flex: 1;
+  min-width: 0;
+}
+
+.stego-tile img,
+.stego-tile video {
   max-width: 100%;
   max-height: 220px;
   border-radius: 4px;

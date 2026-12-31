@@ -21,22 +21,20 @@ const state = {
   vaultPngBytes: null,
   vaultScribbledPixels: 0,
   vaultDrawing: false,
+  vaultClipUrl: null,
   stegoCoverPng: null,
   stegoCoverUrl: null,
   stegoOutPng: null,
   stegoOutUrl: null,
   stegoDiffUrl: null,
-  scopeMode: "input", // "input" | "healed" | "overlay"
   zoomStart: 0, // normalized [0, 1]
   zoomEnd: 1,
   isPanning: false,
   panOriginX: 0,
   panStartSnapshot: 0,
   panEndSnapshot: 1,
-  hoverX: null,
-  hoverY: null,
-  playheadFrac: null, // [0, 1] live playback cursor synced from video monitors
-  drawnPoints: [],
+  hoverFrac: null, // [0, 1] across the plot; shared so both graphs inspect the same packet
+  clocks: { before: null, after: null }, // playback time -> packet, per side
   totalPackets: 1,
   theme: "dark",
   panMoved: false,
@@ -45,8 +43,21 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const TABS = ["repair", "vault", "stego"];
+const SIDES = ["before", "after"];
+const SCOPE_PAD = { top: 24, right: 24, bottom: 30, left: 66 };
+const FAULT_LEAD_IN_SEC = 3;
 
+const TS_PACKET_BYTES = 188;
+const VAULT_CLIP_BYTES = 1.5 * 1024 * 1024; // a few seconds of HD video
+const VAULT_MIN_WIDTH = 220;
+const VAULT_RS_EXPANSION = 255 / 223;
+const VAULT_DAMAGE_FRACTION = 0.02; // Reed-Solomon corrects up to 16 of every 255 bytes
+const FRAME_MAX_WIDTH = 1280;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+const REAL_SAMPLE = "real.ts";
 const SAMPLE_LABELS = {
+  [REAL_SAMPLE]: "Real Recording",
   "jump_0p6s.ts": "0.6 s Splice Sample",
   "jump_64s.ts": "64 s Freeze Sample",
   "clean.ts": "Clean Reference Sample",
@@ -187,16 +198,29 @@ function zoomAt(factor, anchorFrac = 0.5) {
   drawScope();
 }
 
-function focusOnPacket(packetIdx) {
+function focusOnPacket(packetIdx, minHalfSpan = 0) {
   const total = Math.max(1, state.totalPackets);
   const frac = Math.max(0, Math.min(1, packetIdx / total));
-  const halfSpan = Math.min(0.14, Math.max(0.04, 60 / total));
+  const halfSpan = Math.max(minHalfSpan, Math.min(0.14, Math.max(0.04, 60 / total)));
   const [s, e] = clampZoom(frac - halfSpan, frac + halfSpan);
   state.zoomStart = s;
   state.zoomEnd = e;
   updateZoomBadge();
   drawScope();
-  $("scope-wrap").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+/** Zoom both graphs on a fault and park both videos just before it. */
+function inspectFault(packetIdx) {
+  const clock = state.clocks.before;
+  let leadIn = 0;
+  if (clock) {
+    const beforeFault = clockEntry(clock, "idx", packetIdx - 1);
+    const start = clockEntry(clock, "sec", beforeFault.sec - FAULT_LEAD_IN_SEC);
+    leadIn = Math.max(0, packetIdx - start.idx) / Math.max(1, state.totalPackets);
+  }
+  focusOnPacket(packetIdx, leadIn * 1.15); // wide enough to show the videos' starting point
+  seekToPacket(packetIdx, FAULT_LEAD_IN_SEC);
+  $("compare-deck").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function updateZoomBadge() {
@@ -215,17 +239,20 @@ function updateZoomBadge() {
 // Audit, Fault Chips & Autopsy Proof Rendering
 // ---------------------------------------------------------------------------
 
+function renderFaultCount(audit) {
+  const count = audit?.findings.length ?? 0;
+  $("tab-fault-count").textContent = String(count);
+  $("tab-fault-count").hidden = count === 0;
+}
+
+/** One button per fault in the original; they stay after repair so both sides can be compared. */
 function renderFaultChips(audit) {
   const bar = $("fault-chips-bar");
-  const tabCount = $("tab-fault-count");
   if (!audit || !audit.findings.length) {
     bar.hidden = true;
     bar.innerHTML = "";
-    tabCount.hidden = true;
     return;
   }
-  tabCount.textContent = String(audit.findings.length);
-  tabCount.hidden = false;
   bar.hidden = false;
   const shown = audit.findings.slice(0, 10);
   bar.innerHTML = shown
@@ -243,7 +270,7 @@ function renderFaultChips(audit) {
     .join("");
 
   bar.querySelectorAll(".fault-chip").forEach((btn) => {
-    btn.addEventListener("click", () => focusOnPacket(Number(btn.dataset.pkt)));
+    btn.addEventListener("click", () => inspectFault(Number(btn.dataset.pkt)));
   });
 }
 
@@ -287,7 +314,8 @@ function renderAutopsyProof(proof) {
 
 function renderAudit(audit) {
   setBadge($("audit-verdict"), audit);
-  renderFaultChips(audit);
+  renderFaultCount(audit);
+  renderFaultChips(state.inputAudit);
 
   const metrics = [
     ["Packets", audit.packets.toLocaleString(), ""],
@@ -352,7 +380,7 @@ function renderAudit(audit) {
       .join("");
 
     list.querySelectorAll("li.clickable").forEach((item) => {
-      item.addEventListener("click", () => focusOnPacket(Number(item.dataset.pkt)));
+      item.addEventListener("click", () => inspectFault(Number(item.dataset.pkt)));
     });
   }
 }
@@ -368,30 +396,99 @@ function classifyPidRoles(audit) {
 // Modern Broadcast Oscilloscope Renderer
 // ---------------------------------------------------------------------------
 
-function updatePlayheadOverlay() {
-  const ph = $("scope-playhead");
-  const canvas = $("scope-canvas");
-  if (!ph || !canvas || state.playheadFrac === null || !state.inputTimeline) {
-    if (ph) ph.hidden = true;
-    return;
+function sideData(side) {
+  return side === "before"
+    ? { label: "original", timeline: state.inputTimeline, audit: state.inputAudit }
+    : { label: "repaired", timeline: state.healedTimeline, audit: state.healedAudit };
+}
+
+/**
+ * Map playback time to packets for one side. Each entry is a video frame: when it
+ * appears, which packet it starts in, and how long it stays on screen.
+ */
+function buildClock({ timeline, audit }) {
+  if (!timeline || !audit) return null;
+  const roles = classifyPidRoles(audit);
+  const jumps = jumpKeys(audit);
+  const videoPid = audit.pids.find((p) => p.role === "video")?.pid;
+  const media = timeline.events.filter((ev) => ev.kind === "pes" && /video|audio/.test(roles.get(ev.pid)));
+  const frames = media.filter((ev) => ev.pid === videoPid);
+  if (!frames.length) return null;
+  // The MP4 starts at the earliest track, so later tracks begin with a small delay.
+  const firstAudio = media.find((ev) => ev.pid !== videoPid);
+  const delay = firstAudio ? Math.max(0, frames[0].tl - firstAudio.tl) : 0;
+  let ticks = delay < 90_000 ? delay : 0;
+  const clock = [];
+  for (const [i, ev] of frames.entries()) {
+    if (i > 0) {
+      const hold = Math.max(0, ev.step);
+      clock[i - 1].holdSec = hold / 90_000;
+      clock[i - 1].frozen = hold > 0 && jumps.has(`pes:${ev.pid}:${ev.idx}`);
+      ticks += hold;
+    }
+    clock.push({ sec: ticks / 90_000, idx: ev.idx, holdSec: 0, frozen: false });
   }
-  const rect = canvas.getBoundingClientRect();
-  if (!rect.width) {
+  return clock;
+}
+
+/** Last entry whose `field` is at or below `value`. */
+function clockEntry(clock, field, value) {
+  let lo = 0;
+  let hi = clock.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (clock[mid][field] <= value) lo = mid;
+    else hi = mid - 1;
+  }
+  return clock[lo];
+}
+
+/** Move both videos to the frame at a packet, optionally a few seconds earlier. */
+function seekToPacket(packetIdx, leadInSec = 0) {
+  for (const side of SIDES) {
+    const vid = $(`video-${side}`);
+    const clock = state.clocks[side];
+    if (!clock || vid.hidden) continue;
+    // A fault's own packet comes after the freeze, so step back from the frame before it.
+    const entry = clockEntry(clock, "idx", leadInSec ? packetIdx - 1 : packetIdx);
+    vid.currentTime = Math.max(0, entry.sec - leadInSec);
+  }
+}
+
+function updatePlayhead(side) {
+  const ph = $(`playhead-${side}`);
+  const live = $(`live-${side}`);
+  const clock = state.clocks[side];
+  const vid = $(`video-${side}`);
+  if (!clock || vid.hidden) {
     ph.hidden = true;
+    live.textContent = "";
+    live.classList.remove("frozen");
     return;
   }
-  const padLeft = 66;
-  const padRight = 24;
-  const plotW = Math.max(10, rect.width - padLeft - padRight);
-  const frac = state.playheadFrac;
-  if (frac < state.zoomStart || frac > state.zoomEnd) {
+  const entry = clockEntry(clock, "sec", vid.currentTime);
+  live.classList.toggle("frozen", entry.frozen);
+  if (entry.frozen) {
+    const held = Math.min(entry.holdSec, Math.max(0, vid.currentTime - entry.sec));
+    live.textContent = `FROZEN · one frame held for ${entry.holdSec.toFixed(1)} s (${held.toFixed(1)} s so far) · pkt ${entry.idx.toLocaleString()}`;
+  } else {
+    live.textContent = `Normal · frame lasts ${Math.round(entry.holdSec * 1000)} ms · pkt ${entry.idx.toLocaleString()}`;
+  }
+
+  const width = $(`scope-${side}`).getBoundingClientRect().width;
+  const frac = entry.idx / Math.max(1, state.totalPackets - 1);
+  if (!width || frac < state.zoomStart || frac > state.zoomEnd) {
     ph.hidden = true;
     return;
   }
   const rel = (frac - state.zoomStart) / Math.max(1e-6, state.zoomEnd - state.zoomStart);
-  const x = padLeft + rel * plotW;
+  const x = SCOPE_PAD.left + rel * (width - SCOPE_PAD.left - SCOPE_PAD.right);
   ph.hidden = false;
   ph.style.transform = `translateX(${x.toFixed(1)}px)`;
+}
+
+function updatePlayheads() {
+  for (const side of SIDES) updatePlayhead(side);
 }
 
 const BASE_THRESHOLD_MS = 500;
@@ -413,9 +510,38 @@ function longestTypicalMs(audit) {
   return Math.max(0, ...(audit?.pids ?? []).map((p) => (p.typical_step_ticks ?? 0) / 90));
 }
 
+/** Largest visible step on one side, so both graphs can share one vertical scale. */
+function visiblePeakMs({ timeline, audit }) {
+  if (!timeline) return 0;
+  const roles = classifyPidRoles(audit);
+  const maxIdx = Math.max(1, state.totalPackets - 1);
+  let peak = 0;
+  for (const ev of timeline.events) {
+    if (ev.step === null || !channelVisible(ev, roles)) continue;
+    if (ev.idx < state.zoomStart * maxIdx || ev.idx > state.zoomEnd * maxIdx) continue;
+    peak = Math.max(peak, Math.abs(ev.step) / 90);
+  }
+  return peak;
+}
+
+function channelVisible(ev, roles) {
+  if (ev.kind === "pcr") return $("toggle-pcr").checked;
+  const role = roles.get(ev.pid);
+  if (role === "video") return $("toggle-video").checked;
+  if (role === "audio" || role === "audio_ac3") return $("toggle-audio").checked;
+  return true;
+}
+
 function drawScope() {
-  const canvas = $("scope-canvas");
-  const tooltip = $("scope-tooltip");
+  const shown = SIDES.filter((side) => $(`toggle-${side}`).checked);
+  const peakMs = Math.max(0, ...shown.map((side) => visiblePeakMs(sideData(side))));
+  for (const side of shown) drawSide(side, peakMs);
+  updatePlayheads();
+}
+
+function drawSide(side, maxObservedMs) {
+  const canvas = $(`scope-${side}`);
+  const tooltip = $(`tooltip-${side}`);
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
   if (!rect.width) return;
@@ -431,7 +557,7 @@ function drawScope() {
 
   const W = rect.width;
   const H = rect.height;
-  const pad = { top: 24, right: 24, bottom: 30, left: 66 };
+  const pad = SCOPE_PAD;
   const plotW = Math.max(10, W - pad.left - pad.right);
   const plotH = Math.max(10, H - pad.top - pad.bottom);
 
@@ -482,110 +608,60 @@ function drawScope() {
   ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, W, H);
 
-  const showVideo = $("toggle-video").checked;
-  const showAudio = $("toggle-audio").checked;
-  const showPcr = $("toggle-pcr").checked;
-
-  const activeAudit =
-    state.scopeMode === "healed" && state.healedAudit ? state.healedAudit : state.inputAudit;
-  const roles = classifyPidRoles(activeAudit || state.inputAudit);
-
-  const datasets = [];
-  if ((state.scopeMode === "input" || state.scopeMode === "overlay") && state.inputTimeline) {
-    datasets.push({
-      label: "original",
-      timeline: state.inputTimeline,
-      jumps: jumpKeys(state.inputAudit),
-      alpha: state.scopeMode === "overlay" ? 0.5 : 1.0,
-      dashed: state.scopeMode === "overlay",
-      fill: state.scopeMode === "input",
-    });
-  }
-  if ((state.scopeMode === "healed" || state.scopeMode === "overlay") && state.healedTimeline) {
-    datasets.push({
-      label: "repaired",
-      timeline: state.healedTimeline,
-      jumps: jumpKeys(state.healedAudit),
-      alpha: 1.0,
-      dashed: false,
-      fill: true,
-    });
-  }
-
-  if (!datasets.length) {
+  const { label, timeline, audit } = sideData(side);
+  if (!timeline) {
     ctx.fillStyle = pal.emptyInk;
     ctx.font = '500 13px "Inter", sans-serif';
     ctx.textAlign = "center";
-    ctx.fillText("Load a transport stream or select a sample above to plot PTS / DTS / PCR deltas", W / 2, H / 2);
-    state.drawnPoints = [];
+    ctx.fillText(
+      side === "before" ? "Open a video to see its timing" : "Press Repair & Remux to see the corrected timing",
+      W / 2,
+      H / 2,
+    );
+    $(`scale-${side}`).textContent = "";
     tooltip.hidden = true;
     return;
   }
+  const roles = classifyPidRoles(audit);
+  const jumps = jumpKeys(audit);
 
-  // Compute global max index and visible zoom packet window
-  let maxIdx = Math.max(1, state.totalPackets - 1);
-  for (const ds of datasets) {
-    for (const ev of ds.timeline.events) {
-      if (ev.idx > maxIdx) maxIdx = ev.idx;
-    }
-  }
+  // Visible zoom packet window (repair keeps the packet count, so both sides line up)
+  const maxIdx = Math.max(1, state.totalPackets - 1);
   const winMin = state.zoomStart * maxIdx;
   const winMax = Math.max(winMin + 1, state.zoomEnd * maxIdx);
 
-  let maxObservedMs = 0;
   let peakClampedMs = 0;
   const series = [];
 
-  for (const ds of datasets) {
-    const byKey = new Map();
-    for (const ev of ds.timeline.events) {
-      if (ev.step === null) continue;
-      if (ev.kind === "pcr" && !showPcr) continue;
-      const role = roles.get(ev.pid) || "other";
-      if (ev.kind === "pes") {
-        if (role === "video" && !showVideo) continue;
-        if ((role === "audio" || role === "audio_ac3") && !showAudio) continue;
-      }
-      const stepMs = ev.step / 90.0;
-      if (ev.idx >= winMin && ev.idx <= winMax) {
-        maxObservedMs = Math.max(maxObservedMs, Math.abs(stepMs));
-        if (Math.abs(stepMs) > 2600) {
-          peakClampedMs = Math.max(peakClampedMs, Math.abs(stepMs));
-        }
-      }
-      const key = `${ds.label}:${ev.kind}:${ev.pid}`;
-      if (!byKey.has(key)) {
-        const color =
-          ev.kind === "pcr"
-            ? pal.pcr
-            : role === "video"
-              ? pal.video
-              : role === "audio" || role === "audio_ac3"
-                ? pal.audio
-                : pal.other;
-        byKey.set(key, {
-          key,
-          label: ds.label,
-          kind: ev.kind,
-          pid: ev.pid,
-          role,
-          color,
-          alpha: ds.alpha,
-          dashed: ds.dashed,
-          fill: ds.fill,
-          points: [],
-        });
-      }
-      byKey.get(key).points.push({
-        idx: ev.idx,
-        stepTicks: ev.step,
-        stepMs,
-        tl: ev.tl,
-        isJump: ds.jumps.has(`${ev.kind}:${ev.pid}:${ev.idx}`),
-      });
+  const byKey = new Map();
+  for (const ev of timeline.events) {
+    if (ev.step === null || !channelVisible(ev, roles)) continue;
+    const role = roles.get(ev.pid) || "other";
+    const stepMs = ev.step / 90.0;
+    if (ev.idx >= winMin && ev.idx <= winMax && Math.abs(stepMs) > 2600) {
+      peakClampedMs = Math.max(peakClampedMs, Math.abs(stepMs));
     }
-    for (const s of byKey.values()) series.push(s);
+    const key = `${ev.kind}:${ev.pid}`;
+    if (!byKey.has(key)) {
+      const color =
+        ev.kind === "pcr"
+          ? pal.pcr
+          : role === "video"
+            ? pal.video
+            : role === "audio" || role === "audio_ac3"
+              ? pal.audio
+              : pal.other;
+      byKey.set(key, { label, kind: ev.kind, pid: ev.pid, role, color, points: [] });
+    }
+    byKey.get(key).points.push({
+      idx: ev.idx,
+      stepTicks: ev.step,
+      stepMs,
+      tl: ev.tl,
+      isJump: jumps.has(`${key}:${ev.idx}`),
+    });
   }
+  series.push(...byKey.values());
 
   // Adaptive vertical range: zoom in cleanly on healthy/repaired streams (<= 120 ms),
   // expand cleanly up to 2600 ms (with explicit callout badges for >2.6 s spikes).
@@ -595,7 +671,7 @@ function drawScope() {
     : Math.max(600, Math.min(maxObservedMs * 1.18, 2600));
 
   // Raise the line when a track's normal block is itself longer than 500 ms.
-  const typicalMs = longestTypicalMs(activeAudit);
+  const typicalMs = longestTypicalMs(audit);
   const longBlocks = typicalMs > BASE_THRESHOLD_MS;
   const thresholdMs = longBlocks
     ? Math.round(BASE_THRESHOLD_MS + typicalMs)
@@ -604,7 +680,7 @@ function drawScope() {
     ? `Threshold: +${thresholdMs} ms (normal blocks are ${Math.round(typicalMs)} ms)`
     : `Threshold: +${BASE_THRESHOLD_MS} ms`;
 
-  $("scope-scale").textContent = isCleanZoomedY
+  $(`scale-${side}`).textContent = isCleanZoomedY
     ? `Auto-scaled Y (0–${Math.round(yMax)} ms) · all deltas healthy (< 500 ms threshold)`
     : peakClampedMs > 0
       ? `${thresholdText} · peak spike ${(peakClampedMs / 1000).toFixed(2)} s (clamped at 2.6 s)`
@@ -686,10 +762,8 @@ function drawScope() {
   }
 
   // Fault vertical guides
-  const markerAudit =
-    state.scopeMode === "healed" && state.healedAudit ? state.healedAudit : state.inputAudit;
-  if (markerAudit) {
-    for (const f of markerAudit.findings) {
+  if (audit) {
+    for (const f of audit.findings) {
       if (f.packet_index < winMin || f.packet_index > winMax) continue;
       const x = xToPx(f.packet_index);
       ctx.save();
@@ -711,7 +785,7 @@ function drawScope() {
     if (!s.points.length) continue;
 
     // Area gradient fill for primary traces
-    if (s.fill && !s.dashed && s.points.length > 1) {
+    if (s.points.length > 1) {
       ctx.save();
       const fillGrad = ctx.createLinearGradient(0, pad.top, 0, zeroY);
       const rgb =
@@ -751,13 +825,10 @@ function drawScope() {
 
     // Main trace stroke
     ctx.save();
-    ctx.globalAlpha = s.alpha;
     ctx.strokeStyle = s.color;
-    ctx.lineWidth = s.label === "repaired" ? 2.1 : 1.7;
+    ctx.lineWidth = 1.9;
     ctx.lineJoin = "round";
-    if (s.dashed) {
-      ctx.setLineDash([5, 4]);
-    } else if (!isLight) {
+    if (!isLight) {
       ctx.shadowColor = s.color;
       ctx.shadowBlur = 5;
     }
@@ -837,10 +908,11 @@ function drawScope() {
 
   // Hover crosshair & active dot inside clipped region
   let best = null;
-  if (state.hoverX !== null && flatPoints.length) {
+  if (state.hoverFrac !== null && flatPoints.length) {
+    const hoverX = pad.left + state.hoverFrac * plotW;
     let bestDist = Infinity;
     for (const pt of flatPoints) {
-      const d = Math.abs(pt.x - state.hoverX);
+      const d = Math.abs(pt.x - hoverX);
       if (d < bestDist) {
         bestDist = d;
         best = pt;
@@ -890,11 +962,9 @@ function drawScope() {
   ctx.textAlign = "center";
   for (let i = 0; i <= xSteps; i++) {
     const idx = Math.round(winMin + ((winMax - winMin) * i) / xSteps);
+    if (i === xSteps) ctx.textAlign = "right"; // keep the last label inside the canvas
     ctx.fillText(`pkt ${idx.toLocaleString()}`, pad.left + (plotW * i) / xSteps, H - 9);
   }
-
-  state.drawnPoints = flatPoints;
-  updatePlayheadOverlay();
 
   // Floating glassmorphic tooltip
   if (best) {
@@ -915,9 +985,6 @@ function drawScope() {
     const top = Math.max(12, Math.min(H - 115, best.y - 44));
     tooltip.style.left = `${left}px`;
     tooltip.style.top = `${top}px`;
-
-    $("scope-hover").textContent =
-      `[${best.label}] pkt ${best.idx} · PID ${pidHex} (${best.kind}/${best.role}) · step ${best.stepTicks} ticks (${best.stepMs.toFixed(2)} ms) · ts ${best.tl}`;
   } else {
     tooltip.hidden = true;
   }
@@ -926,6 +993,17 @@ function drawScope() {
 // ---------------------------------------------------------------------------
 // Controls & Button State
 // ---------------------------------------------------------------------------
+
+function firstJumpPacket() {
+  const jump = state.inputAudit?.findings.find((f) => f.kind === "forward_jump");
+  return jump ? jump.packet_index : null;
+}
+
+function playBoth() {
+  for (const side of SIDES) {
+    if ($(`toggle-${side}`).checked) $(`video-${side}`).play().catch(() => {});
+  }
+}
 
 function updateButtons() {
   const hasInput = Boolean(state.wasm && state.inputBytes);
@@ -940,9 +1018,7 @@ function updateButtons() {
   $("btn-reset-input").disabled = !hasInput;
   $("btn-export-json").disabled = !hasInput;
   $("btn-vault-pack").disabled = !hasInput;
-  $("view-healed").disabled = !hasHealed;
-  $("view-overlay").disabled = !hasHealed;
-
+  $("btn-play-fault").disabled = !(state.inputMp4Url && firstJumpPacket() !== null);
   $("btn-download-ts").disabled = !hasHealed;
   $("btn-download-mp4").disabled = !state.healedMp4Bytes;
   $("btn-sync-play").disabled = !bothVideos;
@@ -959,12 +1035,18 @@ function updateButtons() {
   $("btn-stego-download").disabled = !(state.wasm && state.stegoOutPng);
 }
 
-function setScopeMode(mode) {
-  state.scopeMode = mode;
-  for (const m of ["input", "healed", "overlay"]) {
-    $(`view-${m}`).classList.toggle("active", m === mode);
-    $(`view-${m}`).setAttribute("aria-pressed", String(m === mode));
+/** Show or hide one side of the comparison; at least one always stays on. */
+function toggleSide(side) {
+  const other = side === "before" ? "after" : "before";
+  if (!$(`toggle-${side}`).checked && !$(`toggle-${other}`).checked) {
+    $(`toggle-${other}`).checked = true;
   }
+  for (const s of SIDES) {
+    const on = $(`toggle-${s}`).checked;
+    $(`side-${s}`).hidden = !on;
+    if (!on) $(`video-${s}`).pause();
+  }
+  $("compare-deck").classList.toggle("single", SIDES.some((s) => !$(`toggle-${s}`).checked));
   drawScope();
 }
 
@@ -995,7 +1077,6 @@ function loadBytesIntoStudio(bytes, name, { keepOriginal = false } = {}) {
   state.healedTimeline = null;
   state.healedAutopsy = null;
   state.healedMp4Bytes = null;
-  state.playheadFrac = null;
 
   state.healedMp4Url = setVideo(
     $("video-after"),
@@ -1010,6 +1091,7 @@ function loadBytesIntoStudio(bytes, name, { keepOriginal = false } = {}) {
 
   state.inputAudit = state.wasm.tsAudit(bytes);
   state.inputTimeline = state.wasm.tsTimeline(bytes);
+  state.clocks = { before: buildClock(sideData("before")), after: null };
 
   let remuxNote = "No H.264 / AAC tracks";
   try {
@@ -1049,8 +1131,9 @@ function loadBytesIntoStudio(bytes, name, { keepOriginal = false } = {}) {
         : `Detected ${plural(state.inputAudit.jump_count, "PES jump")}, ${plural(state.inputAudit.pcr_jump_count, "PCR jump")}, ${plural(state.inputAudit.continuity_error_count, "CC gap")}`
   }</span>`;
 
+  resetVaultLab();
+  resetStegoLab();
   resetZoom();
-  setScopeMode("input");
   updateButtons();
 }
 
@@ -1073,6 +1156,7 @@ function runHeal() {
   state.healedBytes = fixedTs;
   state.healedAudit = fixedAudit;
   state.healedTimeline = fixedTimeline;
+  state.clocks.after = buildClock(sideData("after"));
   state.healedAutopsy = autopsy;
   state.healedMp4Bytes = fixedMp4;
 
@@ -1092,7 +1176,7 @@ function runHeal() {
 
   renderAutopsyProof(autopsy);
   renderAudit(fixedAudit);
-  setScopeMode("overlay");
+  drawScope();
   updateButtons();
   showToast(`Repaired & SHA-256 verified in ${elapsed} ms`);
 }
@@ -1100,6 +1184,60 @@ function runHeal() {
 // ---------------------------------------------------------------------------
 // PixelVault & Frame Steganography Labs
 // ---------------------------------------------------------------------------
+
+function remuxOrNull(tsBytes) {
+  try {
+    return state.wasm.tsRemuxMp4(tsBytes);
+  } catch {
+    return null; // no H.264 / AAC tracks to preview
+  }
+}
+
+/** First few seconds of the stream, cut just before a video frame starts. */
+function firstPlayableClip(bytes, timeline, audit) {
+  if (bytes.length <= VAULT_CLIP_BYTES) return bytes;
+  const limit = Math.floor(VAULT_CLIP_BYTES / TS_PACKET_BYTES);
+  const roles = classifyPidRoles(audit);
+  let cut = 0;
+  for (const ev of timeline?.events ?? []) {
+    if (ev.kind === "pes" && roles.get(ev.pid) === "video" && ev.idx <= limit) {
+      cut = Math.max(cut, ev.idx);
+    }
+  }
+  return bytes.subarray(0, (cut || limit) * TS_PACKET_BYTES);
+}
+
+function hideVaultClip() {
+  state.vaultClipUrl = setVideo(
+    $("vault-video"),
+    $("vault-video-placeholder"),
+    null,
+    state.vaultClipUrl,
+  );
+}
+
+function resetVaultLab() {
+  state.vaultRgb = null;
+  state.vaultSourceBytes = null;
+  state.vaultPngBytes = null;
+  state.vaultScribbledPixels = 0;
+  renderVaultCanvas();
+  hideVaultClip();
+  $("vault-meta").textContent = "Packs the first seconds of the open video into one picture.";
+}
+
+/** Paint a contiguous run of carrier bytes red and count the pixels. */
+function damageVault(startByte, byteCount) {
+  const end = Math.min(state.vaultRgb.length, startByte + byteCount);
+  for (let i = startByte; i < end; i++) state.vaultRgb[i] = i % 3 === 0 ? 239 : 24;
+  state.vaultScribbledPixels += Math.ceil((end - startByte) / 3);
+  hideVaultClip();
+  renderVaultCanvas();
+}
+
+function vaultDamageBytes() {
+  return Math.ceil((state.vaultRgb.length * VAULT_DAMAGE_FRACTION) / 3) * 3;
+}
 
 function renderVaultCanvas() {
   const canvas = $("vault-canvas");
@@ -1132,8 +1270,10 @@ function scribbleVaultAt(clientX, clientY) {
   const px = Math.floor(((clientX - rect.left) / rect.width) * state.vaultWidth);
   const py = Math.floor(((clientY - rect.top) / rect.height) * state.vaultHeight);
   if (px < 0 || py < 0 || px >= state.vaultWidth || py >= state.vaultHeight) return;
-  for (let dy = -1; dy <= 1; dy++) {
-    for (let dx = -1; dx <= 1; dx++) {
+  // Keep the brush visible on large carriers.
+  const brush = Math.max(1, Math.round(state.vaultWidth / VAULT_MIN_WIDTH));
+  for (let dy = -brush; dy <= brush; dy++) {
+    for (let dx = -brush; dx <= brush; dx++) {
       const x = px + dx;
       const y = py + dy;
       if (x >= 0 && y >= 0 && x < state.vaultWidth && y < state.vaultHeight) {
@@ -1145,10 +1285,14 @@ function scribbleVaultAt(clientX, clientY) {
       }
     }
   }
-  renderVaultCanvas();
+  // Paint only the brush area; redrawing the whole carrier on every move is slow.
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "rgb(239, 68, 68)";
+  ctx.fillRect(px - brush, py - brush, brush * 2 + 1, brush * 2 + 1);
+  hideVaultClip();
   $("vault-meta").innerHTML = `
-    <div style="color:var(--fault-ink)">Corrupted ${state.vaultScribbledPixels} pixel writes on carrier frame</div>
-    <div>Run “3. Reed-Solomon Recover” to reconstruct the original transport stream</div>
+    <div style="color:var(--fault-ink)">Drew over ${state.vaultScribbledPixels.toLocaleString()} pixels</div>
+    <div>Run “3. Recover the Video” to reconstruct the original transport stream</div>
   `;
 }
 
@@ -1168,37 +1312,66 @@ function updateStegoDisplay() {
     : "Stego Frame (±1 LSB · visually identical)";
 }
 
+function activeVideo() {
+  return [$("video-after"), $("video-before")].find((v) => !v.hidden) ?? null;
+}
+
+function resetStegoLab() {
+  revokeUrl(state.stegoCoverUrl);
+  revokeUrl(state.stegoOutUrl);
+  revokeUrl(state.stegoDiffUrl);
+  state.stegoCoverPng = null;
+  state.stegoCoverUrl = null;
+  state.stegoOutPng = null;
+  state.stegoOutUrl = null;
+  state.stegoDiffUrl = null;
+  $("stego-orig-img").hidden = true;
+  $("stego-orig-placeholder").hidden = false;
+  $("stego-seek").value = "0";
+  $("stego-seek-tc").textContent = fmtTimecode(0);
+  $("stego-meta").textContent = "Pick a moment, then capture that frame.";
+  updateStegoDisplay();
+}
+
+function seekVideo(vid, seconds) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      vid.removeEventListener("seeked", done);
+      resolve();
+    };
+    const timer = setTimeout(done, 5000);
+    vid.addEventListener("seeked", done);
+    vid.currentTime = seconds;
+  });
+}
+
+async function seekStegoFrame() {
+  const vid = activeVideo();
+  if (!vid || !Number.isFinite(vid.duration)) return;
+  vid.pause();
+  const seconds = Number($("stego-seek").value) * vid.duration;
+  $("stego-seek-tc").textContent = fmtTimecode(seconds);
+  await seekVideo(vid, seconds);
+  captureCoverFrame();
+}
+
 function captureCoverFrame() {
   if (!state.wasm) return;
-  const w = 320;
-  const h = 240;
+  const vid = activeVideo();
+  if (!vid || vid.readyState < 2 || vid.videoWidth === 0) {
+    showToast("Open a video first, then capture a frame from it");
+    return;
+  }
+  const scale = Math.min(1, FRAME_MAX_WIDTH / vid.videoWidth);
+  const w = Math.round(vid.videoWidth * scale);
+  const h = Math.round(vid.videoHeight * scale);
   const off = document.createElement("canvas");
   off.width = w;
   off.height = h;
   const ctx = off.getContext("2d");
-
-  const vid = !$("video-after").hidden
-    ? $("video-after")
-    : !$("video-before").hidden
-      ? $("video-before")
-      : null;
-
-  if (vid && vid.readyState >= 2 && vid.videoWidth > 0) {
-    ctx.drawImage(vid, 0, 0, w, h);
-  } else {
-    const bars = ["#c0c0c0", "#c0c000", "#00c0c0", "#00c000", "#c000c0", "#c00000", "#0000c0"];
-    const bw = w / bars.length;
-    bars.forEach((c, idx) => {
-      ctx.fillStyle = c;
-      ctx.fillRect(idx * bw, 0, Math.ceil(bw), h * 0.72);
-    });
-    const grad = ctx.createLinearGradient(0, h * 0.72, w, h);
-    grad.addColorStop(0, "#0b1019");
-    grad.addColorStop(0.5, "#334155");
-    grad.addColorStop(1, "#e2e8f0");
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, h * 0.72, w, h * 0.28);
-  }
+  ctx.drawImage(vid, 0, 0, w, h);
+  const frameTc = fmtTimecode(vid.currentTime);
 
   const rgba = ctx.getImageData(0, 0, w, h).data;
   const rgb = new Uint8Array(w * h * 3);
@@ -1222,7 +1395,7 @@ function captureCoverFrame() {
   state.stegoDiffUrl = null;
   updateStegoDisplay();
   $("stego-meta").innerHTML = `
-    <div>Cover frame ready: ${w}×${h} 8-bit RGB PNG (${fmtBytes(png.length)}) · LSB capacity: ${fmtBytes(Math.floor((w * h * 3) / 8))}</div>
+    <div>Frame at ${frameTc} captured: ${w}×${h} 8-bit RGB PNG (${fmtBytes(png.length)}) · LSB capacity: ${fmtBytes(Math.floor((w * h * 3) / 8))}</div>
   `;
   updateButtons();
 }
@@ -1246,12 +1419,58 @@ async function loadFixture(name) {
   }
 }
 
+/** Byte ranges of every complete PNG inside a file (a PNG, or an MP4 of PNG frames). */
+function findPngImages(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const images = [];
+  let at = bytes.indexOf(PNG_SIGNATURE[0]);
+  while (at !== -1) {
+    let next = at + 1;
+    if (PNG_SIGNATURE.every((b, i) => bytes[at + i] === b)) {
+      let pos = at + PNG_SIGNATURE.length;
+      while (pos + 12 <= bytes.length) {
+        const isEnd = view.getUint32(pos + 4) === 0x49454e44; // "IEND"
+        pos += 12 + view.getUint32(pos);
+        if (isEnd && pos <= bytes.length) {
+          images.push(bytes.subarray(at, pos));
+          next = pos;
+          break;
+        }
+      }
+    }
+    at = bytes.indexOf(PNG_SIGNATURE[0], next);
+  }
+  return images;
+}
+
+/** Return MPEG-TS bytes: unpack pixel videos frame by frame, pass anything else through. */
+async function readStreamFile(file) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!/\.(mp4|png)$/i.test(file.name)) return [bytes];
+  const images = findPngImages(bytes);
+  if (!images.length) {
+    throw new Error("this file has no pixel-packed video; open a .ts recording instead");
+  }
+  const segments = [];
+  for (const [i, png] of images.entries()) {
+    $("perf-readout").textContent = `Unpacking pixel frame ${i + 1} of ${images.length}…`;
+    await new Promise((resolve) => setTimeout(resolve)); // let the page repaint
+    segments.push(state.wasm.pngUnpack(png));
+  }
+  return segments;
+}
+
 async function handleFiles(fileList) {
   const files = [...fileList];
-  if (!files.length) return;
-  const buffers = await Promise.all(
-    files.map(async (f) => new Uint8Array(await f.arrayBuffer())),
-  );
+  if (!files.length || !state.wasm) return;
+  const buffers = [];
+  try {
+    for (const f of files) buffers.push(...(await readStreamFile(f)));
+  } catch (err) {
+    $("perf-readout").textContent = "Could not open that file";
+    showToast(`Could not open file: ${err.message}`);
+    return;
+  }
   const total = buffers.reduce((s, b) => s + b.length, 0);
   const merged = new Uint8Array(total);
   let off = 0;
@@ -1272,18 +1491,9 @@ async function handleFiles(fileList) {
 function startPlayheadLoop() {
   if (state.rafId !== null) return;
   const tick = () => {
-    const vAfter = $("video-after");
-    const vBefore = $("video-before");
-    const active = !vAfter.paused && !vAfter.hidden ? vAfter : !vBefore.paused && !vBefore.hidden ? vBefore : null;
-    if (!active) {
-      state.rafId = null;
-      return;
-    }
-    if (Number.isFinite(active.duration) && active.duration > 0) {
-      state.playheadFrac = Math.max(0, Math.min(1, active.currentTime / active.duration));
-      updatePlayheadOverlay();
-    }
-    state.rafId = requestAnimationFrame(tick);
+    updatePlayheads();
+    const playing = SIDES.some((side) => !$(`video-${side}`).paused);
+    state.rafId = playing ? requestAnimationFrame(tick) : null;
   };
   state.rafId = requestAnimationFrame(tick);
 }
@@ -1296,10 +1506,7 @@ function wirePlayheadSync(videoEl, tcEl) {
       Number.isFinite(dur) && dur > 0
         ? `${fmtTimecode(cur)} / ${fmtTimecode(dur)}`
         : fmtTimecode(cur);
-    if (Number.isFinite(dur) && dur > 0) {
-      state.playheadFrac = Math.max(0, Math.min(1, cur / dur));
-      updatePlayheadOverlay();
-    }
+    updatePlayheads();
   };
   videoEl.addEventListener("timeupdate", update);
   videoEl.addEventListener("loadedmetadata", update);
@@ -1307,11 +1514,87 @@ function wirePlayheadSync(videoEl, tcEl) {
   videoEl.addEventListener("play", startPlayheadLoop);
 }
 
+/** Zoom, pan, inspect and click-to-seek on one side's graph. */
+function wireScope(side) {
+  const canvas = $(`scope-${side}`);
+  const wrap = canvas.parentElement;
+
+  const plotFraction = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    return (e.clientX - rect.left - SCOPE_PAD.left) / Math.max(1, rect.width - SCOPE_PAD.left - SCOPE_PAD.right);
+  };
+
+  canvas.addEventListener(
+    "wheel",
+    (e) => {
+      if (!state.inputTimeline) return;
+      e.preventDefault();
+      const anchor = Math.max(0, Math.min(1, plotFraction(e)));
+      zoomAt(e.deltaY < 0 ? 0.78 : 1.28, anchor);
+    },
+    { passive: false },
+  );
+
+  canvas.addEventListener("dblclick", resetZoom);
+
+  canvas.addEventListener("pointerdown", (e) => {
+    state.panMoved = false;
+    state.panOriginX = e.clientX;
+    if (state.zoomEnd - state.zoomStart >= 0.999) return;
+    state.isPanning = true;
+    state.panStartSnapshot = state.zoomStart;
+    state.panEndSnapshot = state.zoomEnd;
+    wrap.classList.add("panning");
+    canvas.setPointerCapture(e.pointerId);
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    if (state.isPanning) {
+      const dx = e.clientX - state.panOriginX;
+      if (Math.abs(dx) > 4) state.panMoved = true;
+      const plotW = Math.max(10, rect.width - 90);
+      const span = state.panEndSnapshot - state.panStartSnapshot;
+      const shift = -(dx / plotW) * span;
+      const [s, en] = clampZoom(state.panStartSnapshot + shift, state.panEndSnapshot + shift);
+      state.zoomStart = s;
+      state.zoomEnd = en;
+      updateZoomBadge();
+      drawScope();
+      return;
+    }
+    state.hoverFrac = plotFraction(e);
+    drawScope();
+  });
+
+  const endPan = () => {
+    state.isPanning = false;
+    wrap.classList.remove("panning");
+  };
+  canvas.addEventListener("pointerup", (e) => {
+    const wasMoved = state.panMoved;
+    endPan();
+    if (wasMoved || !state.inputTimeline) return;
+    // Click on a graph moves both videos to that packet
+    const plotFrac = plotFraction(e);
+    if (plotFrac < 0 || plotFrac > 1) return;
+    const streamFrac = state.zoomStart + plotFrac * (state.zoomEnd - state.zoomStart);
+    seekToPacket(Math.round(streamFrac * (state.totalPackets - 1)));
+  });
+  canvas.addEventListener("pointercancel", endPan);
+
+  canvas.addEventListener("mouseleave", () => {
+    state.hoverFrac = null;
+    drawScope();
+  });
+}
+
 function wireEvents() {
   $("btn-theme-toggle").addEventListener("click", () => {
     applyTheme(state.theme === "dark" ? "light" : "dark");
   });
 
+  $("btn-sample-real").addEventListener("click", () => loadFixture(REAL_SAMPLE));
   $("btn-sample-jump").addEventListener("click", () => loadFixture("jump_0p6s.ts"));
   $("btn-sample-clean").addEventListener("click", () => loadFixture("clean.ts"));
   $("btn-sample-64s").addEventListener("click", () => loadFixture("jump_64s.ts"));
@@ -1385,10 +1668,7 @@ function wireEvents() {
   wirePlayheadSync(vBefore, $("before-tc"));
   wirePlayheadSync(vAfter, $("after-tc"));
 
-  $("btn-sync-play").addEventListener("click", () => {
-    vBefore.play().catch(() => {});
-    vAfter.play().catch(() => {});
-  });
+  $("btn-sync-play").addEventListener("click", playBoth);
   $("btn-sync-pause").addEventListener("click", () => {
     vBefore.pause();
     vAfter.pause();
@@ -1396,8 +1676,11 @@ function wireEvents() {
   $("btn-sync-restart").addEventListener("click", () => {
     vBefore.currentTime = 0;
     vAfter.currentTime = 0;
-    vBefore.play().catch(() => {});
-    vAfter.play().catch(() => {});
+    playBoth();
+  });
+  $("btn-play-fault").addEventListener("click", () => {
+    seekToPacket(firstJumpPacket(), FAULT_LEAD_IN_SEC);
+    playBoth();
   });
 
   $("btn-download-ts").addEventListener("click", () => {
@@ -1434,11 +1717,14 @@ function wireEvents() {
 
   // PixelVault v3 Lab
   $("btn-vault-pack").addEventListener("click", () => {
-    const full = state.healedBytes || state.inputBytes;
-    const src = full.length > 64 * 1024 ? full.subarray(0, 64 * 1024) : full;
+    const src = state.healedBytes
+      ? firstPlayableClip(state.healedBytes, state.healedTimeline, state.healedAudit)
+      : firstPlayableClip(state.inputBytes, state.inputTimeline, state.inputAudit);
+    const pixels = (src.length * VAULT_RS_EXPANSION) / 3;
+    const width = Math.max(VAULT_MIN_WIDTH, Math.ceil(Math.sqrt((pixels * 16) / 9)));
     const pass = $("vault-pass").value;
     const t0 = performance.now();
-    const png = state.wasm.vaultPack(src, pass, 220);
+    const png = state.wasm.vaultPack(src, pass, width);
     const decoded = state.wasm.pngDecodeRgb(png);
     const elapsed = (performance.now() - t0).toFixed(1);
 
@@ -1448,6 +1734,7 @@ function wireEvents() {
     state.vaultWidth = decoded.width;
     state.vaultHeight = decoded.height;
     state.vaultScribbledPixels = 0;
+    hideVaultClip();
     renderVaultCanvas();
     $("vault-meta").innerHTML = `
       <div>Packed ${fmtBytes(src.length)} → ${decoded.width}×${decoded.height} TIKTIKV3 PNG (${fmtBytes(png.length)}) in ${elapsed} ms</div>
@@ -1459,28 +1746,19 @@ function wireEvents() {
 
   $("btn-vault-burst").addEventListener("click", () => {
     if (!state.vaultRgb) return;
-    const mid = Math.floor(state.vaultRgb.length / 3);
-    for (let i = 0; i < 60 && mid + i < state.vaultRgb.length; i++) {
-      state.vaultRgb[mid + i] = i % 3 === 0 ? 239 : 24;
-    }
-    state.vaultScribbledPixels += 20;
-    renderVaultCanvas();
+    damageVault(Math.floor(state.vaultRgb.length / 9) * 3, vaultDamageBytes());
     $("vault-meta").innerHTML = `
-      <div style="color:var(--fault-ink)">Injected 60-byte contiguous pixel burst (${state.vaultScribbledPixels} corrupted pixels)</div>
-      <div>Run “3. Reed-Solomon Recover” to heal all corrupted symbols</div>
+      <div style="color:var(--fault-ink)">Wiped a stripe across the picture (${state.vaultScribbledPixels.toLocaleString()} damaged pixels)</div>
+      <div>Run “3. Recover the Video” to heal all corrupted symbols</div>
     `;
   });
 
   $("btn-vault-obliterate-hdr").addEventListener("click", () => {
     if (!state.vaultRgb) return;
-    for (let i = 0; i < 96 && i < state.vaultRgb.length; i++) {
-      state.vaultRgb[i] = i % 3 === 0 ? 239 : 16;
-    }
-    state.vaultScribbledPixels += 32;
-    renderVaultCanvas();
+    damageVault(0, vaultDamageBytes());
     $("vault-meta").innerHTML = `
-      <div style="color:var(--fault-ink)">Obliterated all 96 bytes of primary top-left RS header (HDR_0)</div>
-      <div>Run “3. Reed-Solomon Recover” — TIKTIKV3 will fall back to its replicated mid/tail header</div>
+      <div style="color:var(--fault-ink)">Wiped the top of the picture, including the main header (HDR_0)</div>
+      <div>Run “3. Recover the Video” — TIKTIKV3 will fall back to its replicated mid/tail header</div>
     `;
   });
 
@@ -1505,12 +1783,19 @@ function wireEvents() {
           }
         }
       }
+      state.vaultClipUrl = setVideo(
+        $("vault-video"),
+        $("vault-video-placeholder"),
+        remuxOrNull(rep.payload),
+        state.vaultClipUrl,
+      );
       $("vault-meta").innerHTML = `
         <div style="color:var(--ok-ink)">RECOVERED in ${elapsed} ms · RS corrected <strong>${rep.bytesCorrected}</strong> corrupted bytes · ${exact ? "100% byte-identical" : "mismatch"}</div>
         <div>SHA-256: ${rep.sha256.slice(0, 28)}… · ${rep.encrypted ? "HMAC-SHA256 authenticated" : "SHA-256 verified"}</div>
       `;
       showToast(`Reed-Solomon repaired ${rep.bytesCorrected} bytes`);
     } catch (err) {
+      hideVaultClip();
       $("vault-meta").innerHTML = `<div style="color:var(--fault-ink)">Recovery failed: ${escapeHtml(err.message)}</div>`;
       showToast(err.message);
     }
@@ -1536,6 +1821,7 @@ function wireEvents() {
 
   // Frame Stego Lab
   $("btn-stego-capture").addEventListener("click", captureCoverFrame);
+  $("stego-seek").addEventListener("change", seekStegoFrame);
 
   $("btn-stego-hide").addEventListener("click", () => {
     if (!state.stegoCoverPng) return;
@@ -1590,91 +1876,13 @@ function wireEvents() {
   for (const id of ["toggle-video", "toggle-audio", "toggle-pcr"]) {
     $(id).addEventListener("change", drawScope);
   }
-  for (const m of ["input", "healed", "overlay"]) {
-    $(`view-${m}`).addEventListener("click", () => setScopeMode(m));
+  for (const side of SIDES) {
+    $(`toggle-${side}`).addEventListener("change", () => toggleSide(side));
+    wireScope(side);
   }
   $("btn-zoom-in").addEventListener("click", () => zoomAt(0.55));
   $("btn-zoom-out").addEventListener("click", () => zoomAt(1.8));
   $("btn-zoom-reset").addEventListener("click", resetZoom);
-
-  const canvas = $("scope-canvas");
-  const wrap = $("scope-wrap");
-
-  canvas.addEventListener(
-    "wheel",
-    (e) => {
-      if (!state.inputTimeline) return;
-      e.preventDefault();
-      const rect = canvas.getBoundingClientRect();
-      const anchor = Math.max(0, Math.min(1, (e.clientX - rect.left - 66) / Math.max(1, rect.width - 90)));
-      zoomAt(e.deltaY < 0 ? 0.78 : 1.28, anchor);
-    },
-    { passive: false },
-  );
-
-  canvas.addEventListener("dblclick", resetZoom);
-
-  canvas.addEventListener("pointerdown", (e) => {
-    state.panMoved = false;
-    state.panOriginX = e.clientX;
-    if (state.zoomEnd - state.zoomStart >= 0.999) return;
-    state.isPanning = true;
-    state.panStartSnapshot = state.zoomStart;
-    state.panEndSnapshot = state.zoomEnd;
-    wrap.classList.add("panning");
-    canvas.setPointerCapture(e.pointerId);
-  });
-
-  canvas.addEventListener("pointermove", (e) => {
-    const rect = canvas.getBoundingClientRect();
-    if (state.isPanning) {
-      const dx = e.clientX - state.panOriginX;
-      if (Math.abs(dx) > 4) state.panMoved = true;
-      const plotW = Math.max(10, rect.width - 90);
-      const span = state.panEndSnapshot - state.panStartSnapshot;
-      const shift = -(dx / plotW) * span;
-      const [s, en] = clampZoom(state.panStartSnapshot + shift, state.panEndSnapshot + shift);
-      state.zoomStart = s;
-      state.zoomEnd = en;
-      updateZoomBadge();
-      drawScope();
-      return;
-    }
-    state.hoverX = e.clientX - rect.left;
-    state.hoverY = e.clientY - rect.top;
-    drawScope();
-  });
-
-  const endPan = () => {
-    state.isPanning = false;
-    wrap.classList.remove("panning");
-  };
-  canvas.addEventListener("pointerup", (e) => {
-    const wasMoved = state.panMoved;
-    endPan();
-    if (wasMoved || !state.inputTimeline) return;
-    // Click on oscilloscope seeks playable video monitors to that timeline position
-    const rect = canvas.getBoundingClientRect();
-    const plotFrac = (e.clientX - rect.left - 66) / Math.max(1, rect.width - 90);
-    if (plotFrac < 0 || plotFrac > 1) return;
-    const streamFrac = state.zoomStart + plotFrac * (state.zoomEnd - state.zoomStart);
-    state.playheadFrac = Math.max(0, Math.min(1, streamFrac));
-    for (const vid of [$("video-before"), $("video-after")]) {
-      if (!vid.hidden && Number.isFinite(vid.duration) && vid.duration > 0) {
-        vid.currentTime = state.playheadFrac * vid.duration;
-      }
-    }
-    updatePlayheadOverlay();
-  });
-  canvas.addEventListener("pointercancel", endPan);
-
-  canvas.addEventListener("mouseleave", () => {
-    state.hoverX = null;
-    state.hoverY = null;
-    $("scope-tooltip").hidden = true;
-    $("scope-hover").textContent = "Hover to inspect packet · scroll to zoom · drag to pan · double-click to reset";
-    drawScope();
-  });
 
   window.addEventListener("resize", drawScope);
 }
@@ -1695,9 +1903,10 @@ async function boot() {
     const elapsed = (performance.now() - t0).toFixed(0);
     $("engine-dot").classList.add("ready");
     $("engine-status").textContent = `WASM Ready · ${fmtBytes(state.wasm.wasmBytes)} · ${elapsed} ms`;
-    const probe = await fetch("/fixtures/jump_0p6s.ts", { method: "HEAD" });
+    const probe = await fetch(`/fixtures/${REAL_SAMPLE}`, { method: "HEAD" });
     if (probe.ok) {
-      await loadFixture("jump_0p6s.ts");
+      $("btn-sample-real").hidden = false;
+      await loadFixture(REAL_SAMPLE);
     }
   } catch (err) {
     $("engine-dot").classList.add("error");

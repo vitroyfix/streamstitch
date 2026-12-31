@@ -67,12 +67,12 @@
               <span class="source-name" id="source-name">No transport stream loaded</span>
               <span class="verdict-badge" id="command-verdict"></span>
             </div>
-            <span class="source-detail" id="source-detail">Drop one or more .ts / .m2ts files anywhere. Processing stays 100% local in WebAssembly.</span>
+            <span class="source-detail" id="source-detail">Drop a .ts recording or a pixel-packed .mp4 anywhere. Processing stays 100% local in WebAssembly.</span>
           </div>
 
           <div class="toolbar">
             <button class="btn" id="btn-open" type="button">Open Stream…</button>
-            <input id="file-input" type="file" accept=".ts,.m2ts,video/mp2t" multiple hidden />
+            <input id="file-input" type="file" accept=".ts,.m2ts,.mp4,.png,video/mp2t" multiple hidden />
             <button class="btn btn-primary" id="btn-heal" type="button" disabled>
               <span class="btn-indicator" aria-hidden="true"></span>
               Repair &amp; Remux
@@ -82,7 +82,8 @@
 
         <div class="command-secondary">
           <div class="toolbar">
-            <span class="group-label">Synthetic Samples</span>
+            <button class="btn btn-chip" id="btn-sample-real" type="button" hidden>Real Recording</button>
+            <span class="group-label">Test Patterns</span>
             <button class="btn btn-chip" id="btn-sample-jump" type="button">0.6 s Splice</button>
             <button class="btn btn-chip" id="btn-sample-64s" type="button">64 s Freeze</button>
             <button class="btn btn-chip" id="btn-sample-clean" type="button">Clean Reference</button>
@@ -102,15 +103,29 @@
 
       <!-- TAB 1: INSPECTOR & REPAIR -->
       <div class="tab-panel" role="tabpanel" id="panel-repair" aria-labelledby="tab-repair">
-        <!-- Modern Broadcast Oscilloscope -->
-        <section class="scope-frame" aria-label="MPEG-TS timestamp step oscilloscope">
+        <!-- Side-by-side comparison: each side has its video and its own live graph -->
+        <section class="deck-section" aria-label="Original and repaired comparison">
+          <div class="scope-frame">
           <div class="panel-head">
             <div class="scope-title-group">
-              <h2 class="panel-title">Timestamp Delta Oscilloscope</h2>
+              <h2 class="panel-title">Timing Oscilloscope</h2>
               <span class="mono-pill" id="scope-window-badge">90 kHz · Full Range</span>
             </div>
 
             <div class="scope-controls">
+              <div class="channel-toggles" role="group" aria-label="Sides to show">
+                <label class="channel-pill">
+                  <input type="checkbox" id="toggle-before" checked />
+                  <span class="dot dot-fault"></span>
+                  <span>Original</span>
+                </label>
+                <label class="channel-pill">
+                  <input type="checkbox" id="toggle-after" checked />
+                  <span class="dot dot-ok"></span>
+                  <span>Repaired</span>
+                </label>
+              </div>
+
               <div class="channel-toggles" role="group" aria-label="Signal channels">
                 <label class="channel-pill">
                   <input type="checkbox" id="toggle-video" checked />
@@ -129,12 +144,6 @@
                 </label>
               </div>
 
-              <div class="segmented" role="group" aria-label="Trace comparison mode">
-                <button type="button" id="view-input" class="active" aria-pressed="true">Original</button>
-                <button type="button" id="view-healed" aria-pressed="false" disabled>Repaired</button>
-                <button type="button" id="view-overlay" aria-pressed="false" disabled>Overlay</button>
-              </div>
-
               <div class="zoom-controls" role="group" aria-label="Oscilloscope zoom">
                 <button type="button" class="btn-icon" id="btn-zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
                 <button type="button" class="btn-icon btn-icon-text" id="btn-zoom-reset" title="Reset zoom" aria-label="Reset zoom">1×</button>
@@ -143,21 +152,86 @@
             </div>
           </div>
 
-          <div class="fault-chips-bar" id="fault-chips-bar" hidden aria-label="Detected anomalies"></div>
 
-          <div class="scope-canvas-wrap" id="scope-wrap">
-            <canvas
-              id="scope-canvas"
-              role="img"
-              aria-label="MPEG-TS timestamp delta chart. Spikes crossing the 500 ms threshold line indicate discontinuities."
-            ></canvas>
-            <div class="scope-playhead" id="scope-playhead" hidden aria-hidden="true"></div>
-            <div class="scope-tooltip" id="scope-tooltip" hidden></div>
+          <div class="fault-chips-bar" id="fault-chips-bar" hidden aria-label="Detected anomalies"></div>
           </div>
 
-          <div class="scope-footer">
-            <span class="mono" id="scope-hover">Hover to inspect packet · scroll to zoom · drag to pan · double-click to reset</span>
-            <span class="mono scope-scale-note" id="scope-scale">Threshold: +500 ms (45,000 ticks @ 90 kHz)</span>
+          <div class="transport-bar">
+            <button class="btn btn-small btn-ok" id="btn-play-fault" type="button" disabled>▶ Play Through the First Freeze</button>
+            <button class="btn btn-small" id="btn-sync-play" type="button" disabled>▶ Play Both</button>
+            <button class="btn btn-small" id="btn-sync-pause" type="button" disabled>❚❚ Pause Both</button>
+            <button class="btn btn-small" id="btn-sync-restart" type="button" disabled>↺ Restart Both</button>
+            <span class="transport-note mono">Hover to inspect both · click to seek · scroll to zoom · drag to pan</span>
+          </div>
+
+          <div class="deck-grid" id="compare-deck">
+            <article class="panel monitor-panel" id="side-before">
+              <div class="panel-head">
+                <div class="monitor-title-wrap">
+                  <span class="monitor-dot dot-fault"></span>
+                  <h2 class="panel-title">Original (not repaired)</h2>
+                </div>
+                <span class="verdict-badge" id="before-badge"></span>
+              </div>
+              <div class="monitor-body">
+                <div class="video-shell">
+                  <video id="video-before" controls playsinline hidden></video>
+                  <div class="video-placeholder" id="placeholder-before">Open a video to preview it</div>
+                </div>
+                <div class="monitor-foot mono">
+                  <span id="before-meta">No preview</span>
+                  <span id="before-tc">00:00.00</span>
+                </div>
+              </div>
+              <div class="scope-live mono" id="live-before"></div>
+              <div class="scope-canvas-wrap">
+                <canvas
+                  class="scope-canvas"
+                  id="scope-before"
+                  role="img"
+                  aria-label="Original (not repaired): timing between frames. Spikes marked in red are jumps."
+                ></canvas>
+                <div class="scope-playhead" id="playhead-before" hidden aria-hidden="true"></div>
+                <div class="scope-tooltip" id="tooltip-before" hidden></div>
+              </div>
+              <div class="scope-footer">
+                <span class="mono scope-scale-note" id="scale-before"></span>
+              </div>
+            </article>
+
+            <article class="panel monitor-panel" id="side-after">
+              <div class="panel-head">
+                <div class="monitor-title-wrap">
+                  <span class="monitor-dot dot-ok"></span>
+                  <h2 class="panel-title">Repaired</h2>
+                </div>
+                <span class="verdict-badge" id="after-badge"></span>
+              </div>
+              <div class="monitor-body">
+                <div class="video-shell">
+                  <video id="video-after" controls playsinline hidden></video>
+                  <div class="video-placeholder" id="placeholder-after">Press “Repair &amp; Remux” to build the corrected video</div>
+                </div>
+                <div class="monitor-foot mono">
+                  <span id="after-meta">Not repaired yet</span>
+                  <span id="after-tc">00:00.00</span>
+                </div>
+              </div>
+              <div class="scope-live mono" id="live-after"></div>
+              <div class="scope-canvas-wrap">
+                <canvas
+                  class="scope-canvas"
+                  id="scope-after"
+                  role="img"
+                  aria-label="Repaired: timing between frames. Spikes marked in red are jumps."
+                ></canvas>
+                <div class="scope-playhead" id="playhead-after" hidden aria-hidden="true"></div>
+                <div class="scope-tooltip" id="tooltip-after" hidden></div>
+              </div>
+              <div class="scope-footer">
+                <span class="mono scope-scale-note" id="scale-after"></span>
+              </div>
+            </article>
           </div>
         </section>
 
@@ -187,58 +261,6 @@
           <div class="autopsy-grid" id="autopsy-grid"></div>
         </section>
 
-        <!-- Side-by-Side Broadcast Preview Deck -->
-        <section class="deck-section" aria-label="Before and after playback comparison">
-          <div class="deck-grid">
-            <article class="panel monitor-panel">
-              <div class="panel-head">
-                <div class="monitor-title-wrap">
-                  <span class="monitor-dot dot-fault"></span>
-                  <h2 class="panel-title">Input Monitor</h2>
-                </div>
-                <span class="verdict-badge" id="before-badge"></span>
-              </div>
-              <div class="monitor-body">
-                <div class="video-shell">
-                  <video id="video-before" controls playsinline hidden></video>
-                  <div class="video-placeholder" id="placeholder-before">Load an H.264 / AAC MPEG-TS stream to preview</div>
-                </div>
-                <div class="monitor-foot mono">
-                  <span id="before-meta">No preview</span>
-                  <span id="before-tc">00:00.00</span>
-                </div>
-              </div>
-            </article>
-
-            <article class="panel monitor-panel">
-              <div class="panel-head">
-                <div class="monitor-title-wrap">
-                  <span class="monitor-dot dot-ok"></span>
-                  <h2 class="panel-title">Repaired Monitor</h2>
-                </div>
-                <span class="verdict-badge" id="after-badge"></span>
-              </div>
-              <div class="monitor-body">
-                <div class="video-shell">
-                  <video id="video-after" controls playsinline hidden></video>
-                  <div class="video-placeholder" id="placeholder-after">Run “Repair &amp; Remux” to generate zero-FFmpeg MP4 preview</div>
-                </div>
-                <div class="monitor-foot mono">
-                  <span id="after-meta">Not repaired yet</span>
-                  <span id="after-tc">00:00.00</span>
-                </div>
-              </div>
-            </article>
-          </div>
-
-          <div class="transport-bar">
-            <button class="btn btn-small" id="btn-sync-play" type="button" disabled>▶ Play Both Synced</button>
-            <button class="btn btn-small" id="btn-sync-pause" type="button" disabled>❚❚ Pause Both</button>
-            <button class="btn btn-small" id="btn-sync-restart" type="button" disabled>↺ Restart Both</button>
-            <span class="transport-note mono" id="transport-note">Playhead automatically syncs to the oscilloscope</span>
-          </div>
-        </section>
-
         <!-- Forensic Audit Panel -->
         <article class="panel">
           <div class="panel-head">
@@ -246,7 +268,7 @@
               <h2 class="panel-title">StreamLens Forensic Audit</h2>
               <span class="verdict-badge" id="audit-verdict"></span>
             </div>
-            <span class="mono-pill">Click any finding to zoom oscilloscope</span>
+            <span class="mono-pill">Click any finding to inspect it on both sides</span>
           </div>
 
           <div class="metrics-row" id="metrics-row">
@@ -310,15 +332,23 @@
             </div>
 
             <div class="toolbar">
-              <button class="btn btn-small btn-fault" id="btn-vault-burst" type="button" disabled>2a. Corrupt 60 B Burst</button>
-              <button class="btn btn-small btn-fault" id="btn-vault-obliterate-hdr" type="button" disabled>2b. Obliterate Top-Left Header</button>
-              <button class="btn btn-small btn-ok" id="btn-vault-recover" type="button" disabled>3. Reed-Solomon Recover</button>
+              <button class="btn btn-small btn-fault" id="btn-vault-burst" type="button" disabled>2a. Wipe a Stripe</button>
+              <button class="btn btn-small btn-fault" id="btn-vault-obliterate-hdr" type="button" disabled>2b. Wipe the Top Header</button>
+              <button class="btn btn-small btn-ok" id="btn-vault-recover" type="button" disabled>3. Recover the Video</button>
               <button class="btn btn-small" id="btn-vault-download" type="button" disabled>Download Carrier Image</button>
             </div>
 
-            <div class="carrier-preview" id="vault-preview">
-              <canvas id="vault-canvas" class="interactive-canvas" hidden></canvas>
-              <span class="video-placeholder" id="vault-placeholder">Pack the active stream into a TIKTIKV3 carrier, then scribble directly on pixels or blast the header to test recovery</span>
+            <div class="stego-views">
+              <div class="stego-tile" id="vault-preview">
+                <canvas id="vault-canvas" class="interactive-canvas" hidden></canvas>
+                <span class="video-placeholder" id="vault-placeholder">Open a video and pack it. The picture will look like noise, because its pixels hold the video file. Draw on it to damage it.</span>
+                <span class="stego-caption">Video stored as pixels</span>
+              </div>
+              <div class="stego-tile">
+                <video id="vault-video" controls playsinline hidden></video>
+                <span class="video-placeholder" id="vault-video-placeholder">Press “3. Recover the Video” to play what comes back out of the picture</span>
+                <span class="stego-caption">Video recovered from the pixels</span>
+              </div>
             </div>
 
             <div class="lab-telemetry mono" id="vault-meta">
@@ -366,11 +396,17 @@
               <button class="btn btn-small" id="btn-stego-download" type="button" disabled>Download Stego Image</button>
             </div>
 
+            <label class="frame-picker mono">
+              <span>Pick a moment</span>
+              <input type="range" id="stego-seek" min="0" max="0.999" step="0.001" value="0" />
+              <span id="stego-seek-tc">00:00.00</span>
+            </label>
+
             <div class="stego-views">
               <div class="stego-tile">
                 <img id="stego-orig-img" alt="Original frame" hidden />
-                <span class="video-placeholder" id="stego-orig-placeholder">Capture a live video frame (or broadcast bars fallback)</span>
-                <span class="stego-caption">Original 8-bit RGB Frame</span>
+                <span class="video-placeholder" id="stego-orig-placeholder">Open a video, then capture a frame from it</span>
+                <span class="stego-caption">Original Video Frame</span>
               </div>
               <div class="stego-tile">
                 <img id="stego-out-img" alt="Stego frame with hidden message" hidden />
@@ -390,7 +426,7 @@
     <div class="drop-overlay" id="drop-overlay" hidden>
       <div class="drop-box">
         <span class="brand-mark drop-mark" aria-hidden="true"></span>
-        <div>Drop MPEG-TS segments to inspect locally</div>
+        <div>Drop a recording to inspect it locally</div>
       </div>
     </div>
 

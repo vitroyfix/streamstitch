@@ -136,3 +136,11 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Cause:** The graph used its own fixed 500 ms limit instead of the audit's findings.
 
 **Fix:** Dots, badges and the tooltip alert now come from the matching audit (original or repaired), keyed by track and packet. The threshold line moves above the longest normal block when that block exceeds 500 ms.
+
+### Studio playhead slid through freezes
+
+**Symptom:** While the original video was frozen on one frame, the line on the oscilloscope kept moving past the fault.
+
+**Cause:** The line was placed at `currentTime / duration` of the packet range, which assumes every packet lasts equally long. A 64 s jump sits in one packet.
+
+**Fix:** Each side builds a clock from its own video DTS values (`buildClock`), mapping playback time to the packet of the frame on screen. The original's line now waits on the spike for the length of the freeze.
