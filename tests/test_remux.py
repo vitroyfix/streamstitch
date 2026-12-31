@@ -75,6 +75,92 @@ class TestPureRustRemux(unittest.TestCase):
                 self.assertEqual(dec.returncode, 0, dec.stderr)
                 self.assertEqual(dec.stderr.strip(), "")
 
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "ffmpeg/ffprobe required for resolution-change and lip-sync tests",
+    )
+    def test_midstream_resolution_change_and_av_lipsync_edit_list(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="streamstitch_remux_adv_") as tmp:
+            tmp_dir = Path(tmp)
+            seg_a = tmp_dir / "a.ts"
+            seg_b = tmp_dir / "b.ts"
+            joined = tmp_dir / "joined.ts"
+            out_avc3 = tmp_dir / "avc3.mp4"
+
+            # 1. Mid-stream SPS/PPS resolution switch (320x240 -> 640x360) must produce avc3 & decode cleanly.
+            for out_p, size in ((seg_a, "320x240"), (seg_b, "640x360")):
+                p = subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=25:duration=1",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0",
+                        "-f", "mpegts", str(out_p),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+            joined.write_bytes(seg_a.read_bytes() + seg_b.read_bytes())
+
+            remux_p = subprocess.run(
+                [str(REPAIR_RUST), "--mp4", str(joined), str(out_avc3)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(remux_p.returncode, 0, remux_p.stderr)
+            mp4_bytes = out_avc3.read_bytes()
+            self.assertIn(b"avc3", mp4_bytes)
+            dec = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", str(out_avc3), "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(dec.returncode, 0, dec.stderr)
+            self.assertEqual(dec.stderr.strip(), "")
+
+            # 2. Audio starting 0.5s after video must preserve lip-sync via edts/elst.
+            skew_ts = tmp_dir / "av_offset.ts"
+            skew_mp4 = tmp_dir / "av_offset.mp4"
+            p_skew = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=2",
+                    "-itsoffset", "0.5",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "0",
+                    "-c:a", "aac", "-f", "mpegts", str(skew_ts),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_skew.returncode, 0, p_skew.stderr)
+            remux_s = subprocess.run(
+                [str(REPAIR_RUST), "--remux-only", str(skew_ts), str(skew_mp4)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(remux_s.returncode, 0, remux_s.stderr)
+            self.assertIn(b"elst", skew_mp4.read_bytes())
+
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-show_entries", "stream=codec_type,start_time",
+                    "-of", "csv=p=0", str(skew_mp4),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+            starts = {}
+            for line in probe.stdout.strip().splitlines():
+                parts = line.split(",")
+                if len(parts) == 2:
+                    starts[parts[0]] = float(parts[1])
+            self.assertIn("video", starts)
+            self.assertIn("audio", starts)
+            self.assertGreaterEqual(starts["audio"] - starts["video"], 0.40)
+
 
 if __name__ == "__main__":
     unittest.main()

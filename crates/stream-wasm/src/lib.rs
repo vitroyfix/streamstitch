@@ -6,10 +6,11 @@
 use std::fmt::Write as _;
 
 use stream_core::{
-    audit_mpegts, decode_png_rgb, encode_png_rgb, fix_timestamps, inject_faults, inspect_timeline,
-    pack_carrier, pack_vault_v2, remux_ts_to_mp4, repair_and_remux_mp4, stego_diff_png,
-    stego_embed_png, stego_extract_png, unpack_carrier, unpack_vault_v2, wrap33, ChaosFault,
-    RgbImage, TsFixer, JUMP_THRESHOLD,
+    audit_mpegts, autopsy_repair_proof, decode_png_rgb, encode_png_rgb, fix_timestamps,
+    inject_faults, inspect_timeline, pack_carrier, pack_vault_v2_with_opts, remux_ts_to_mp4,
+    repair_and_remux_mp4, stego_diff_png, stego_embed_png_with_opts, stego_extract_png,
+    unpack_carrier, unpack_vault_v2, wrap33, ChaosFault, RgbImage, TsFixer, JUMP_THRESHOLD,
+    WASM_PBKDF2_ITERS,
 };
 use wasm_bindgen::prelude::*;
 
@@ -399,6 +400,35 @@ pub unsafe extern "C" fn wasm_ts_audit_json(ptr: *const u8, len: usize) -> i32 {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn wasm_ts_autopsy_json(
+    before_ptr: *const u8,
+    before_len: usize,
+    after_ptr: *const u8,
+    after_len: usize,
+) -> i32 {
+    let p = autopsy_repair_proof(
+        slice_from_raw(before_ptr, before_len),
+        slice_from_raw(after_ptr, after_len),
+    );
+    let json = format!(
+        "{{\"packets_total\":{},\"packets_modified\":{},\"bytes_total\":{},\"bytes_changed\":{},\"video_frames_total\":{},\"video_frames_identical\":{},\"audio_frames_total\":{},\"audio_frames_identical\":{},\"video_digest_before\":\"{}\",\"video_digest_after\":\"{}\",\"only_timestamps_modified\":{},\"all_payloads_identical\":{}}}",
+        p.packets_total,
+        p.packets_modified,
+        p.bytes_total,
+        p.bytes_changed,
+        p.video_frames_total,
+        p.video_frames_identical,
+        p.audio_frames_total,
+        p.audio_frames_identical,
+        p.video_digest_before,
+        p.video_digest_after,
+        p.only_timestamps_modified,
+        p.all_payloads_identical,
+    );
+    set_result(json.into_bytes())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn wasm_ts_timeline_json(ptr: *const u8, len: usize) -> i32 {
     match build_timeline_json(slice_from_raw(ptr, len)) {
         Ok(s) => set_result(s.into_bytes()),
@@ -490,10 +520,26 @@ pub unsafe extern "C" fn wasm_vault_pack(
     len: usize,
     pass_ptr: *const u8,
     pass_len: usize,
+    salt_ptr: *const u8,
+    salt_len: usize,
     width: u32,
 ) -> i32 {
     let pass = std::str::from_utf8(slice_from_raw(pass_ptr, pass_len)).unwrap_or("");
-    match pack_vault_v2(slice_from_raw(ptr, len), pass, width) {
+    let salt_slice = slice_from_raw(salt_ptr, salt_len);
+    let salt_opt = if salt_slice.len() == 12 {
+        let mut s = [0u8; 12];
+        s.copy_from_slice(salt_slice);
+        Some(s)
+    } else {
+        None
+    };
+    match pack_vault_v2_with_opts(
+        slice_from_raw(ptr, len),
+        pass,
+        width,
+        salt_opt,
+        WASM_PBKDF2_ITERS,
+    ) {
         Ok(png) => set_result(png),
         Err(e) => set_error(e.to_string()),
     }
@@ -528,13 +574,29 @@ pub unsafe extern "C" fn wasm_stego_embed(
     msg_len: usize,
     pass_ptr: *const u8,
     pass_len: usize,
+    salt_ptr: *const u8,
+    salt_len: usize,
 ) -> i32 {
     let msg = match std::str::from_utf8(slice_from_raw(msg_ptr, msg_len)) {
         Ok(s) => s,
         Err(_) => return set_error("message is not valid UTF-8"),
     };
     let pass = std::str::from_utf8(slice_from_raw(pass_ptr, pass_len)).unwrap_or("");
-    match stego_embed_png(slice_from_raw(png_ptr, png_len), msg, pass) {
+    let salt_slice = slice_from_raw(salt_ptr, salt_len);
+    let salt_opt = if salt_slice.len() == 12 {
+        let mut s = [0u8; 12];
+        s.copy_from_slice(salt_slice);
+        Some(s)
+    } else {
+        None
+    };
+    match stego_embed_png_with_opts(
+        slice_from_raw(png_ptr, png_len),
+        msg,
+        pass,
+        salt_opt,
+        WASM_PBKDF2_ITERS,
+    ) {
         Ok(png) => set_result(png),
         Err(e) => set_error(e.to_string()),
     }

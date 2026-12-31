@@ -19,11 +19,12 @@ pub use audit::{
     FindingKind, PidAudit, PidRole,
 };
 pub use chaos::{inject_faults, ChaosFault};
-pub use remux::{remux_ts_to_mp4, repair_and_remux_mp4, RemuxError};
+pub use remux::{autopsy_repair_proof, remux_ts_to_mp4, repair_and_remux_mp4, AutopsyProof, RemuxError};
 pub use vault::{
-    hex_encode, hmac_sha256, pack_vault_v2, rs_decode_block, rs_encode_block, sha256,
-    stego_diff_png, stego_embed_png, stego_extract_png, unpack_vault_v2, StegoReport, VaultError,
-    VaultReport, STEGO_MAGIC, VAULT_MAGIC,
+    hex_encode, hmac_sha256, pack_vault_v2, pack_vault_v2_with_opts, pbkdf2_hmac_sha256_64,
+    rs_decode_block, rs_encode_block, sha256, stego_diff_png, stego_embed_png,
+    stego_embed_png_with_opts, stego_extract_png, unpack_vault_v2, StegoReport, VaultError,
+    VaultReport, DEFAULT_PBKDF2_ITERS, STEGO_MAGIC, VAULT_MAGIC, WASM_PBKDF2_ITERS,
 };
 
 pub use deflate::{

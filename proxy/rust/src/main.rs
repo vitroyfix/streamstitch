@@ -1,23 +1,36 @@
 //! Zero-dependency self-healing live HLS HTTP/1.1 edge proxy (Rust).
 //!
 //! Proxies `.m3u8` playlists and `.ts` segments from an upstream HTTP origin,
-//! healing MPEG-TS timestamp splices in constant memory across segment
-//! boundaries using `stream_core::TsFixer`, and exposing `/healthz` (JSON)
-//! and `/metrics` (Prometheus exposition).
+//! maintaining per-playlist `TsFixer` state with strict media-sequence ordering,
+//! bounded gap pre-fetching, epoch reset on origin restart, Content-Length
+//! truncation checks, content-addressed segment caching, and `/healthz` +
+//! `/metrics` telemetry.
 //!
 //! Usage:
 //!   proxy-rust --origin http://127.0.0.1:9000 [--listen 127.0.0.1:8090] [--strip-discontinuity]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use stream_core::TsFixer;
+use stream_core::{sha256, TsFixer};
+
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_UPSTREAM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_SEGMENTS: usize = 64;
+const MAX_SEEN_PATHS: usize = 4096;
+const MAX_SEQ_SNAPSHOTS: usize = 4096;
+const MAX_ROUTE_ENTRIES: usize = 8192;
+const MAX_REQUEST_HEADERS: usize = 128;
+const MAX_GAP_PREFETCH: u64 = 16;
 
 #[derive(Clone)]
 struct OriginConfig {
@@ -28,39 +41,223 @@ struct OriginConfig {
     strip_discontinuity: bool,
 }
 
+#[derive(Clone)]
+struct CachedSegment {
+    raw_hash: [u8; 32],
+    body: Vec<u8>,
+    jumps_healed: usize,
+    total_jumps: usize,
+    final_offset: u64,
+    cc_delta: usize,
+}
+
+struct ChannelState {
+    epoch: u64,
+    fixer: TsFixer,
+    cache: HashMap<String, CachedSegment>,
+    cache_order: VecDeque<String>,
+    seen_uris: HashSet<String>,
+    seen_order: VecDeque<String>,
+    playlist_seq: HashMap<String, u64>,
+    seq_to_uri: BTreeMap<u64, String>,
+    seq_snapshots: BTreeMap<u64, TsFixer>,
+    last_playlist_seq_base: Option<u64>,
+    last_healed_seq: Option<u64>,
+}
+
+impl ChannelState {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            fixer: TsFixer::new(),
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            seen_uris: HashSet::new(),
+            seen_order: VecDeque::new(),
+            playlist_seq: HashMap::new(),
+            seq_to_uri: BTreeMap::new(),
+            seq_snapshots: BTreeMap::new(),
+            last_playlist_seq_base: None,
+            last_healed_seq: None,
+        }
+    }
+
+    fn reset_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.fixer = TsFixer::new();
+        self.cache.clear();
+        self.cache_order.clear();
+        self.seen_uris.clear();
+        self.seen_order.clear();
+        self.playlist_seq.clear();
+        self.seq_to_uri.clear();
+        self.seq_snapshots.clear();
+        self.last_healed_seq = None;
+    }
+
+    fn save_seq_snapshot(&mut self, seq: u64, snap: TsFixer) {
+        self.seq_snapshots.insert(seq, snap);
+        while self.seq_snapshots.len() > MAX_SEQ_SNAPSHOTS {
+            if let Some((&oldest, _)) = self.seq_snapshots.iter().next() {
+                self.seq_snapshots.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_playlist(&mut self, playlist_dir: &str, text: &str) -> Vec<String> {
+        let mut seq_base: u64 = 0;
+        let mut uris: Vec<String> = Vec::new();
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+                if let Ok(n) = rest.trim().parse::<u64>() {
+                    seq_base = n;
+                }
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            uris.push(resolve_uri(playlist_dir, line));
+        }
+
+        // Origin restart / media-sequence rollback starts a fresh epoch.
+        if let Some(prev_base) = self.last_playlist_seq_base {
+            if seq_base < prev_base {
+                self.reset_epoch();
+            }
+        }
+        self.last_playlist_seq_base = Some(seq_base);
+
+        for (i, uri) in uris.iter().enumerate() {
+            let seq = seq_base.saturating_add(i as u64);
+            self.playlist_seq.insert(uri.clone(), seq);
+            self.seq_to_uri.insert(seq, uri.clone());
+        }
+        if self.playlist_seq.len() > MAX_SEEN_PATHS {
+            let cutoff = seq_base.saturating_sub(MAX_SEEN_PATHS as u64 / 2);
+            self.playlist_seq.retain(|_, &mut v| v >= cutoff);
+            self.seq_to_uri.retain(|&k, _| k >= cutoff);
+        }
+        uris
+    }
+
+    fn remember_seen(&mut self, uri: &str) {
+        if self.seen_uris.insert(uri.to_string()) {
+            self.seen_order.push_back(uri.to_string());
+            while self.seen_order.len() > MAX_SEEN_PATHS {
+                if let Some(old) = self.seen_order.pop_front() {
+                    self.seen_uris.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn put_cache(&mut self, uri: &str, entry: CachedSegment) {
+        if !self.cache.contains_key(uri) {
+            self.cache_order.push_back(uri.to_string());
+        }
+        self.cache.insert(uri.to_string(), entry);
+        while self.cache_order.len() > MAX_CACHED_SEGMENTS {
+            if let Some(old) = self.cache_order.pop_front() {
+                self.cache.remove(&old);
+            }
+        }
+    }
+}
+
 struct SharedState {
     origin: OriginConfig,
-    fixers: BTreeMap<String, TsFixer>,
-    segments_served: u64,
-    playlists_served: u64,
-    bytes_proxied: u64,
+    channels: Mutex<BTreeMap<String, Arc<Mutex<ChannelState>>>>,
+    segment_routes: Mutex<(HashMap<String, String>, VecDeque<String>)>,
+    segments_served: AtomicU64,
+    playlists_served: AtomicU64,
+    bytes_proxied: AtomicU64,
+    cache_hits: AtomicU64,
 }
 
 impl SharedState {
     fn new(origin: OriginConfig) -> Self {
         Self {
             origin,
-            fixers: BTreeMap::new(),
-            segments_served: 0,
-            playlists_served: 0,
-            bytes_proxied: 0,
+            channels: Mutex::new(BTreeMap::new()),
+            segment_routes: Mutex::new((HashMap::new(), VecDeque::new())),
+            segments_served: AtomicU64::new(0),
+            playlists_served: AtomicU64::new(0),
+            bytes_proxied: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
         }
     }
 
-    fn reset(&mut self) {
-        self.fixers.clear();
-        self.segments_served = 0;
-        self.playlists_served = 0;
-        self.bytes_proxied = 0;
+    fn register_routes(&self, playlist_key: &str, uris: &[String]) {
+        let mut guard = self.segment_routes.lock().unwrap();
+        let (map, order) = &mut *guard;
+        for uri in uris {
+            if !map.contains_key(uri) {
+                order.push_back(uri.clone());
+            }
+            map.insert(uri.clone(), playlist_key.to_string());
+        }
+        while order.len() > MAX_ROUTE_ENTRIES {
+            if let Some(old) = order.pop_front() {
+                map.remove(&old);
+            }
+        }
+    }
+
+    fn channel_key_for_segment(&self, full_uri: &str) -> String {
+        let guard = self.segment_routes.lock().unwrap();
+        if let Some(pl) = guard.0.get(full_uri) {
+            return pl.clone();
+        }
+        dir_prefix_for_path(full_uri)
+    }
+
+    fn get_or_create_channel(&self, key: &str) -> Arc<Mutex<ChannelState>> {
+        let mut map = self.channels.lock().unwrap();
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(ChannelState::new()))),
+        )
+    }
+
+    fn reset(&self) {
+        self.channels.lock().unwrap().clear();
+        let mut routes = self.segment_routes.lock().unwrap();
+        routes.0.clear();
+        routes.1.clear();
+        self.segments_served.store(0, Ordering::Relaxed);
+        self.playlists_served.store(0, Ordering::Relaxed);
+        self.bytes_proxied.store(0, Ordering::Relaxed);
+        self.cache_hits.store(0, Ordering::Relaxed);
+    }
+
+    fn collect_channel_stats(&self) -> Vec<(String, stream_core::TsFixStats)> {
+        let entries: Vec<(String, Arc<Mutex<ChannelState>>)> = self
+            .channels
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        entries
+            .into_iter()
+            .map(|(k, ch)| (k, ch.lock().unwrap().fixer.stats()))
+            .collect()
     }
 
     fn healthz_json(&self) -> String {
+        let stats_list = self.collect_channel_stats();
         let mut total_packets = 0usize;
         let mut total_jumps = 0usize;
         let mut total_pcrs = 0usize;
         let mut total_cc = 0usize;
-        for fixer in self.fixers.values() {
-            let st = fixer.stats();
+        for (_, st) in &stats_list {
             total_packets += st.packets;
             total_jumps += st.jumps;
             total_pcrs += st.pcrs_adjusted;
@@ -69,21 +266,21 @@ impl SharedState {
         let mut out = String::with_capacity(512);
         let _ = write!(
             out,
-            "{{\"status\":\"ok\",\"origin\":\"{}\",\"segments_served\":{},\"playlists_served\":{},\"bytes_proxied\":{},\"packets_processed\":{},\"jumps_healed_total\":{},\"pcrs_adjusted_total\":{},\"continuity_errors_total\":{},\"channels\":{{",
+            "{{\"status\":\"ok\",\"origin\":\"{}\",\"segments_served\":{},\"playlists_served\":{},\"bytes_proxied\":{},\"cache_hits\":{},\"packets_processed\":{},\"jumps_healed_total\":{},\"pcrs_adjusted_total\":{},\"continuity_errors_total\":{},\"channels\":{{",
             self.origin.raw,
-            self.segments_served,
-            self.playlists_served,
-            self.bytes_proxied,
+            self.segments_served.load(Ordering::Relaxed),
+            self.playlists_served.load(Ordering::Relaxed),
+            self.bytes_proxied.load(Ordering::Relaxed),
+            self.cache_hits.load(Ordering::Relaxed),
             total_packets,
             total_jumps,
             total_pcrs,
             total_cc,
         );
-        for (i, (k, fixer)) in self.fixers.iter().enumerate() {
+        for (i, (k, st)) in stats_list.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let st = fixer.stats();
             let _ = write!(
                 out,
                 "\"{}\":{{\"packets\":{},\"pes_timestamps\":{},\"jumps_healed\":{},\"final_offset\":{},\"pcrs_adjusted\":{},\"continuity_errors\":{}}}",
@@ -95,12 +292,12 @@ impl SharedState {
     }
 
     fn prometheus_metrics(&self) -> String {
+        let stats_list = self.collect_channel_stats();
         let mut total_packets = 0usize;
         let mut total_jumps = 0usize;
         let mut total_pcrs = 0usize;
         let mut total_cc = 0usize;
-        for fixer in self.fixers.values() {
-            let st = fixer.stats();
+        for (_, st) in &stats_list {
             total_packets += st.packets;
             total_jumps += st.jumps;
             total_pcrs += st.pcrs_adjusted;
@@ -110,6 +307,9 @@ impl SharedState {
             "# HELP streamstitch_segments_total Total MPEG-TS segments proxied and healed.\n\
              # TYPE streamstitch_segments_total counter\n\
              streamstitch_segments_total {}\n\
+             # HELP streamstitch_cache_hits_total Total healed MPEG-TS segments served from per-channel cache.\n\
+             # TYPE streamstitch_cache_hits_total counter\n\
+             streamstitch_cache_hits_total {}\n\
              # HELP streamstitch_playlists_total Total HLS playlists served.\n\
              # TYPE streamstitch_playlists_total counter\n\
              streamstitch_playlists_total {}\n\
@@ -128,9 +328,10 @@ impl SharedState {
              # HELP streamstitch_continuity_errors_total Total MPEG-TS continuity counter gaps observed.\n\
              # TYPE streamstitch_continuity_errors_total counter\n\
              streamstitch_continuity_errors_total {}\n",
-            self.segments_served,
-            self.playlists_served,
-            self.bytes_proxied,
+            self.segments_served.load(Ordering::Relaxed),
+            self.cache_hits.load(Ordering::Relaxed),
+            self.playlists_served.load(Ordering::Relaxed),
+            self.bytes_proxied.load(Ordering::Relaxed),
             total_packets,
             total_jumps,
             total_pcrs,
@@ -161,7 +362,7 @@ fn parse_origin(raw: &str, strip_discontinuity: bool) -> Result<OriginConfig, St
     })
 }
 
-fn stream_key_for_path(path: &str) -> String {
+fn dir_prefix_for_path(path: &str) -> String {
     let clean = path.split('?').next().unwrap_or(path);
     match clean.rfind('/') {
         Some(idx) => clean[..=idx].to_string(),
@@ -169,34 +370,92 @@ fn stream_key_for_path(path: &str) -> String {
     }
 }
 
-fn decode_chunked(mut src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    while !src.is_empty() {
-        let Some(crlf) = src.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = std::str::from_utf8(&src[..crlf]).unwrap_or("0").trim();
-        let size_hex = size_str.split(';').next().unwrap_or("0").trim();
-        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        src = &src[crlf + 2..];
-        if size == 0 {
-            break;
+fn normalize_path_with_query(raw: &str) -> String {
+    let (p, q) = match raw.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (raw, None),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
         }
-        let take = size.min(src.len());
-        out.extend_from_slice(&src[..take]);
-        src = &src[take..];
-        if src.starts_with(b"\r\n") {
-            src = &src[2..];
-        }
+    }
+    let mut out = format!("/{}", parts.join("/"));
+    if let Some(qs) = q {
+        out.push('?');
+        out.push_str(qs);
     }
     out
 }
 
+fn resolve_uri(base_dir: &str, raw_uri: &str) -> String {
+    if let Some(rest) = raw_uri
+        .strip_prefix("http://")
+        .or_else(|| raw_uri.strip_prefix("https://"))
+    {
+        if let Some(idx) = rest.find('/') {
+            return normalize_path_with_query(&rest[idx..]);
+        }
+        return "/".to_string();
+    }
+    if raw_uri.starts_with('/') {
+        normalize_path_with_query(raw_uri)
+    } else {
+        normalize_path_with_query(&format!("{base_dir}{raw_uri}"))
+    }
+}
+
+fn decode_chunked(mut src: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut saw_terminator = false;
+    while !src.is_empty() {
+        let Some(crlf) = src.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked encoding".to_string());
+        };
+        let size_str = std::str::from_utf8(&src[..crlf]).unwrap_or("").trim();
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "invalid chunk size".to_string())?;
+        src = &src[crlf + 2..];
+        if size == 0 {
+            saw_terminator = true;
+            break;
+        }
+        if src.len() < size + 2 || &src[size..size + 2] != b"\r\n" {
+            return Err("truncated chunk body".to_string());
+        }
+        if out.len().saturating_add(size) > MAX_UPSTREAM_BYTES {
+            return Err("upstream response exceeded 64 MiB limit".to_string());
+        }
+        out.extend_from_slice(&src[..size]);
+        src = &src[size + 2..];
+    }
+    if !saw_terminator {
+        return Err("missing terminating chunk".to_string());
+    }
+    Ok(out)
+}
+
 fn fetch_upstream(origin: &OriginConfig, path: &str) -> Result<(u16, String, Vec<u8>), String> {
-    let mut stream =
-        TcpStream::connect(&origin.host_port).map_err(|e| format!("connect {}: {e}", origin.host_port))?;
+    if !path.starts_with('/') || path.contains('\r') || path.contains('\n') {
+        return Err("invalid upstream request path".to_string());
+    }
+    let addr = origin
+        .host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {}: {e}", origin.host_port))?
+        .next()
+        .ok_or_else(|| format!("no address for {}", origin.host_port))?;
+    let mut stream = TcpStream::connect_timeout(&addr, UPSTREAM_TIMEOUT)
+        .map_err(|e| format!("connect {}: {e}", origin.host_port))?;
+    let _ = stream.set_read_timeout(Some(UPSTREAM_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(UPSTREAM_TIMEOUT));
+
     let full_path = if origin.base_path.is_empty() {
         path.to_string()
     } else {
@@ -211,9 +470,14 @@ fn fetch_upstream(origin: &OriginConfig, path: &str) -> Result<(u16, String, Vec
         .map_err(|e| format!("write upstream: {e}"))?;
 
     let mut raw = Vec::new();
+    let max_total = (MAX_UPSTREAM_BYTES + 65_536) as u64;
     stream
+        .take(max_total + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("read upstream: {e}"))?;
+    if raw.len() as u64 > max_total {
+        return Err("upstream response exceeded 64 MiB limit".to_string());
+    }
 
     let hdr_end = raw
         .windows(4)
@@ -230,6 +494,7 @@ fn fetch_upstream(origin: &OriginConfig, path: &str) -> Result<(u16, String, Vec
 
     let mut content_type = "application/octet-stream".to_string();
     let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -238,14 +503,27 @@ fn fetch_upstream(origin: &OriginConfig, path: &str) -> Result<(u16, String, Vec
                 content_type = val.to_string();
             } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
                 is_chunked = true;
+            } else if kl == "content-length" {
+                content_length = val.parse::<usize>().ok();
             }
         }
     }
 
     let body_slice = &raw[hdr_end + 4..];
     let body = if is_chunked {
-        decode_chunked(body_slice)
+        decode_chunked(body_slice)?
     } else {
+        if body_slice.len() > MAX_UPSTREAM_BYTES {
+            return Err("upstream response exceeded 64 MiB limit".to_string());
+        }
+        if let Some(expected) = content_length {
+            if body_slice.len() != expected {
+                return Err(format!(
+                    "truncated upstream body: got {} bytes, Content-Length={expected}",
+                    body_slice.len()
+                ));
+            }
+        }
         body_slice.to_vec()
     };
     Ok((status_code, content_type, body))
@@ -272,7 +550,180 @@ fn send_http(
     let _ = stream.flush();
 }
 
-fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>) {
+fn heal_with_fixer(fixer: &mut TsFixer, raw_hash: [u8; 32], body: &[u8]) -> CachedSegment {
+    let jumps_before = fixer.stats().jumps;
+    let cc_before = fixer.stats().continuity_errors;
+    let mut out = Vec::with_capacity(body.len());
+    for chunk in body.chunks(16 * 1024) {
+        fixer.push_into(chunk, &mut out);
+    }
+    let tail = fixer.flush();
+    out.extend_from_slice(&tail);
+    let stats = fixer.stats();
+    CachedSegment {
+        raw_hash,
+        body: out,
+        jumps_healed: stats.jumps - jumps_before,
+        total_jumps: stats.jumps,
+        final_offset: stats.final_offset,
+        cc_delta: stats.continuity_errors - cc_before,
+    }
+}
+
+fn segment_headers(seg: &CachedSegment, cache_status: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("X-Streamstitch-Cache", cache_status.to_string()),
+        ("X-Streamstitch-Jumps-Healed", seg.jumps_healed.to_string()),
+        ("X-Streamstitch-Total-Jumps", seg.total_jumps.to_string()),
+        ("X-Streamstitch-Offset", seg.final_offset.to_string()),
+        ("X-Streamstitch-Continuity-Errors", seg.cc_delta.to_string()),
+    ]
+}
+
+fn process_segment(
+    shared: &SharedState,
+    full_uri: &str,
+    body: &[u8],
+) -> (CachedSegment, &'static str) {
+    let raw_hash = sha256(body);
+    let channel_key = shared.channel_key_for_segment(full_uri);
+    let ch = shared.get_or_create_channel(&channel_key);
+
+    // Phase 1: check cache and determine if we need to pre-fetch missing sequence gap.
+    let gap_plan: Option<(u64, Vec<(u64, String)>)> = {
+        let st = ch.lock().unwrap();
+        if let Some(cached) = st.cache.get(full_uri) {
+            if cached.raw_hash == raw_hash {
+                shared.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return (cached.clone(), "HIT");
+            }
+        }
+        if let (Some(&target_seq), Some(last_seq)) =
+            (st.playlist_seq.get(full_uri), st.last_healed_seq)
+        {
+            if target_seq > last_seq + 1 && (target_seq - last_seq - 1) <= MAX_GAP_PREFETCH {
+                let mut missing = Vec::new();
+                let mut complete = true;
+                for s in (last_seq + 1)..target_seq {
+                    if let Some(u) = st.seq_to_uri.get(&s) {
+                        missing.push((s, u.clone()));
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete {
+                    Some((st.epoch, missing))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // Fetch missing gap segments outside the channel lock so strictly in-order healing works.
+    let mut prefetched: Vec<(u64, String, [u8; 32], Vec<u8>)> = Vec::new();
+    let mut gap_epoch = None;
+    let mut prefetch_ok = true;
+    if let Some((ep, missing)) = gap_plan {
+        gap_epoch = Some(ep);
+        for (seq, uri) in missing {
+            match fetch_upstream(&shared.origin, &uri) {
+                Ok((200, _, gap_body)) => {
+                    let h = sha256(&gap_body);
+                    prefetched.push((seq, uri, h, gap_body));
+                }
+                _ => {
+                    prefetch_ok = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut st = ch.lock().unwrap();
+    if let Some(cached) = st.cache.get(full_uri) {
+        if cached.raw_hash == raw_hash {
+            shared.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return (cached.clone(), "HIT");
+        }
+    }
+
+    if prefetch_ok && gap_epoch == Some(st.epoch) {
+        for (seq, uri, h, gap_body) in prefetched {
+            let already_past = st.last_healed_seq.is_some_and(|l| seq <= l);
+            if !already_past {
+                let snap = st.fixer.clone();
+                st.save_seq_snapshot(seq, snap);
+                let seg = heal_with_fixer(&mut st.fixer, h, &gap_body);
+                st.last_healed_seq = Some(seq);
+                st.remember_seen(&uri);
+                st.put_cache(&uri, seg);
+            }
+        }
+    }
+
+    if let Some(&req_seq) = st.playlist_seq.get(full_uri) {
+        match st.last_healed_seq {
+            Some(last) if req_seq <= last => {
+                // Evicted segment with saved pre-segment snapshot -> deterministic byte-identical re-heal.
+                if let Some(snap) = st.seq_snapshots.get(&req_seq).cloned() {
+                    let mut replay = snap;
+                    let seg = heal_with_fixer(&mut replay, raw_hash, body);
+                    st.put_cache(full_uri, seg.clone());
+                    return (seg, "REHEAL");
+                }
+                // Never healed in this epoch (e.g., joined mid-playlist then sought back) -> stateless heal.
+                let mut stateless = TsFixer::new();
+                return (heal_with_fixer(&mut stateless, raw_hash, body), "BYPASS-OOO");
+            }
+            Some(last) if req_seq > last + 1 => {
+                // Unfillable forward gap (viewer paused > 16 segs or gap segment expired):
+                // carry current offset into a fresh cadence and advance last_healed_seq.
+                st.fixer.reset_cadence_keeping_offset();
+                let snap = st.fixer.clone();
+                st.save_seq_snapshot(req_seq, snap);
+                let seg = heal_with_fixer(&mut st.fixer, raw_hash, body);
+                st.last_healed_seq = Some(req_seq);
+                st.remember_seen(full_uri);
+                st.put_cache(full_uri, seg.clone());
+                return (seg, "RESUMED");
+            }
+            _ => {
+                let snap = st.fixer.clone();
+                st.save_seq_snapshot(req_seq, snap);
+                let seg = heal_with_fixer(&mut st.fixer, raw_hash, body);
+                st.last_healed_seq = Some(req_seq);
+                st.remember_seen(full_uri);
+                st.put_cache(full_uri, seg.clone());
+                return (seg, "MISS");
+            }
+        }
+    }
+
+    // Unsequenced segment (no playlist fetched): if the same URI was already seen
+    // with different bytes (rolling live filename overwrite), heal statelessly so
+    // we serve fresh timestamps without corrupting prior channel state.
+    if st.seen_uris.contains(full_uri) {
+        let mut stateless = TsFixer::new();
+        let seg = heal_with_fixer(&mut stateless, raw_hash, body);
+        st.put_cache(full_uri, seg.clone());
+        return (seg, "MISS");
+    }
+
+    let seg = heal_with_fixer(&mut st.fixer, raw_hash, body);
+    st.remember_seen(full_uri);
+    st.put_cache(full_uri, seg.clone());
+    (seg, "MISS")
+}
+
+fn handle_client(mut stream: TcpStream, shared: Arc<SharedState>) {
+    let _ = stream.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(UPSTREAM_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -281,13 +732,18 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>) {
     if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
         return;
     }
-    // Drain request headers
-    loop {
+
+    let mut req_headers: HashMap<String, String> = HashMap::new();
+    for _ in 0..MAX_REQUEST_HEADERS {
         let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some((k, v)) = line.split_once(':') {
+                    req_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
         }
     }
 
@@ -297,9 +753,21 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>) {
     let clean = path.split('?').next().unwrap_or(path);
 
     if method == "POST" && clean == "/reset" {
-        if let Ok(mut st) = shared.lock() {
-            st.reset();
+        let confirmed = req_headers
+            .get("x-streamstitch-reset")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if !confirmed {
+            send_http(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json",
+                &[],
+                b"{\"error\":\"X-Streamstitch-Reset: 1 header required\"}\n",
+            );
+            return;
         }
+        shared.reset();
         send_http(&mut stream, 200, "OK", "application/json", &[], b"{\"reset\":true}\n");
         return;
     }
@@ -310,12 +778,12 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>) {
     }
 
     if clean == "/healthz" {
-        let body = shared.lock().unwrap().healthz_json();
+        let body = shared.healthz_json();
         send_http(&mut stream, 200, "OK", "application/json", &[], body.as_bytes());
         return;
     }
     if clean == "/metrics" {
-        let body = shared.lock().unwrap().prometheus_metrics();
+        let body = shared.prometheus_metrics();
         send_http(
             &mut stream,
             200,
@@ -327,40 +795,28 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>) {
         return;
     }
 
-    let origin = shared.lock().unwrap().origin.clone();
-    match fetch_upstream(&origin, path) {
+    let norm_full_uri = normalize_path_with_query(path);
+    let is_ts_ext = clean.ends_with(".ts") || clean.ends_with(".m2ts");
+
+    // Fetch upstream outside every lock; 404s and truncated responses never create channels.
+    match fetch_upstream(&shared.origin, path) {
         Ok((status, ctype, body)) if status == 200 => {
-            if clean.ends_with(".ts") || clean.ends_with(".m2ts") || ctype.contains("mp2t") {
-                let key = stream_key_for_path(path);
-                let (repaired, headers) = {
-                    let mut st = shared.lock().unwrap();
-                    let fixer = st.fixers.entry(key).or_default();
-                    let jumps_before = fixer.stats().jumps;
-                    let cc_before = fixer.stats().continuity_errors;
-                    let mut out = Vec::with_capacity(body.len());
-                    for chunk in body.chunks(16 * 1024) {
-                        fixer.push_into(chunk, &mut out);
-                    }
-                    let tail = fixer.flush();
-                    out.extend_from_slice(&tail);
-                    let stats = fixer.stats();
-                    st.segments_served += 1;
-                    st.bytes_proxied += out.len() as u64;
-                    let hdrs = vec![
-                        ("X-Streamstitch-Jumps-Healed", (stats.jumps - jumps_before).to_string()),
-                        ("X-Streamstitch-Total-Jumps", stats.jumps.to_string()),
-                        ("X-Streamstitch-Offset", stats.final_offset.to_string()),
-                        (
-                            "X-Streamstitch-Continuity-Errors",
-                            (stats.continuity_errors - cc_before).to_string(),
-                        ),
-                    ];
-                    (out, hdrs)
-                };
-                send_http(&mut stream, 200, "OK", "video/mp2t", &headers, &repaired);
+            if is_ts_ext || ctype.contains("mp2t") {
+                let (seg, cache_status) = process_segment(&shared, &norm_full_uri, &body);
+                shared.segments_served.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .bytes_proxied
+                    .fetch_add(seg.body.len() as u64, Ordering::Relaxed);
+                let hdrs = segment_headers(&seg, cache_status);
+                send_http(&mut stream, 200, "OK", "video/mp2t", &hdrs, &seg.body);
             } else if clean.ends_with(".m3u8") || ctype.to_ascii_lowercase().contains("mpegurl") {
                 let text = String::from_utf8_lossy(&body);
-                let rewritten = if origin.strip_discontinuity {
+                let pl_dir = dir_prefix_for_path(clean);
+                let ch = shared.get_or_create_channel(clean);
+                let uris = ch.lock().unwrap().record_playlist(&pl_dir, &text);
+                shared.register_routes(clean, &uris);
+
+                let rewritten = if shared.origin.strip_discontinuity {
                     let mut s: String = text
                         .lines()
                         .filter(|l| l.trim() != "#EXT-X-DISCONTINUITY")
@@ -373,7 +829,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>) {
                 } else {
                     text.into_owned()
                 };
-                shared.lock().unwrap().playlists_served += 1;
+                shared.playlists_served.fetch_add(1, Ordering::Relaxed);
                 send_http(
                     &mut stream,
                     200,
@@ -457,7 +913,7 @@ fn main() -> ExitCode {
     };
 
     eprintln!("Streamstitch Rust HLS proxy listening on http://{listen} -> {}", origin.raw);
-    let shared = Arc::new(Mutex::new(SharedState::new(origin)));
+    let shared = Arc::new(SharedState::new(origin));
 
     for incoming in listener.incoming() {
         match incoming {

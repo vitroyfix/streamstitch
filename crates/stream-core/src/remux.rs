@@ -5,11 +5,12 @@
 //! AudioSpecificConfig, and writes a spec-compliant `ftyp` + `moov` + `mdat`
 //! MP4 container playable directly in browsers, FFmpeg, and VLC.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::pes;
 use crate::ts::{pid, wrap33, PTS_DTS_MOD, TS_PACKET_SIZE, TS_SYNC};
 use crate::tsfix::{fix_timestamps, TsFixStats};
+use crate::vault::{hex_encode, sha256};
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const MVHD_TIMESCALE: u32 = 1_000;
@@ -24,6 +25,7 @@ pub enum RemuxError {
     NoMediaTracks,
     MissingVideoConfig,
     MissingAudioConfig,
+    UnsupportedCodec(&'static str),
     InvalidStream(&'static str),
 }
 
@@ -33,6 +35,9 @@ impl core::fmt::Display for RemuxError {
             RemuxError::NoMediaTracks => write!(f, "no H.264 or AAC tracks found in MPEG-TS"),
             RemuxError::MissingVideoConfig => write!(f, "H.264 stream missing SPS/PPS NAL units"),
             RemuxError::MissingAudioConfig => write!(f, "AAC stream missing ADTS header"),
+            RemuxError::UnsupportedCodec(name) => {
+                write!(f, "unsupported codec in PMT: {name} (pure-Rust remuxer supports H.264 + AAC)")
+            }
             RemuxError::InvalidStream(msg) => write!(f, "invalid stream: {msg}"),
         }
     }
@@ -289,7 +294,7 @@ fn parse_pat(pkt: &[u8], off: usize, pmt_pids: &mut HashSet<u16>) {
     }
 }
 
-fn parse_pmt_types(pkt: &[u8], off: usize, pid_types: &mut HashMap<u16, u8>) {
+fn parse_pmt_types(pkt: &[u8], off: usize, pid_types: &mut BTreeMap<u16, u8>) {
     if off >= TS_PACKET_SIZE {
         return;
     }
@@ -383,10 +388,17 @@ fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-fn parse_adts_frames(data: &[u8]) -> Vec<(AudioConfig, Vec<u8>)> {
+/// Parse complete ADTS frames from `data`, returning `(frames, consumed_bytes)`.
+/// Leaves any trailing incomplete ADTS frame in the unconsumed suffix so the
+/// caller can carry it across PES boundaries.
+fn parse_adts_frames_streaming(data: &[u8]) -> (Vec<(usize, AudioConfig, Vec<u8>)>, usize) {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i + 7 <= data.len() {
+    let mut i = 0usize;
+    while i < data.len() {
+        if i + 7 > data.len() {
+            // Keep potential partial sync/header for next PES.
+            return (out, i);
+        }
         if data[i] != 0xff || (data[i + 1] & 0xf0) != 0xf0 {
             i += 1;
             continue;
@@ -399,8 +411,14 @@ fn parse_adts_frames(data: &[u8]) -> Vec<(AudioConfig, Vec<u8>)> {
             | (usize::from(data[i + 4]) << 3)
             | usize::from((data[i + 5] >> 5) & 0x07);
         let hdr_len = if protection_absent { 7 } else { 9 };
-        if sf_idx >= AAC_SAMPLE_RATES.len() || frame_len < hdr_len || i + frame_len > data.len() {
-            break;
+        if sf_idx >= AAC_SAMPLE_RATES.len() || frame_len < hdr_len {
+            // False sync word; advance past it.
+            i += 1;
+            continue;
+        }
+        if i + frame_len > data.len() {
+            // Valid ADTS frame straddling into the next PES packet.
+            return (out, i);
         }
         let aot = profile + 1; // 2 = AAC-LC
         let asc0 = (aot << 3) | ((sf_idx as u8) >> 1);
@@ -410,10 +428,10 @@ fn parse_adts_frames(data: &[u8]) -> Vec<(AudioConfig, Vec<u8>)> {
             channel_count: u16::from(if channel_cfg == 7 { 8 } else { channel_cfg.max(1) }),
             asc: [asc0, asc1],
         };
-        out.push((cfg, data[i + hdr_len..i + frame_len].to_vec()));
+        out.push((i, cfg, data[i + hdr_len..i + frame_len].to_vec()));
         i += frame_len;
     }
-    out
+    (out, i)
 }
 
 fn unwrap_monotonic(stamps: &[u64]) -> Vec<i64> {
@@ -645,27 +663,55 @@ fn build_avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     box_wrap(b"avcC", &p)
 }
 
-fn build_video_stsd(width: u16, height: u16, sps: &[u8], pps: &[u8]) -> Vec<u8> {
+fn build_edts(delay_ms: u32, media_dur_ms: u32, media_time: i32) -> Option<Vec<u8>> {
+    if delay_ms == 0 && media_time <= 0 {
+        return None;
+    }
+    let mut entries: Vec<(u32, i32)> = Vec::new();
+    if delay_ms > 0 {
+        entries.push((delay_ms, -1));
+    }
+    entries.push((media_dur_ms, media_time.max(0)));
+    let mut p = Vec::with_capacity(4 + entries.len() * 12);
+    p.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for (seg_dur, m_time) in entries {
+        p.extend_from_slice(&seg_dur.to_be_bytes());
+        p.extend_from_slice(&m_time.to_be_bytes());
+        p.extend_from_slice(&1u16.to_be_bytes()); // media_rate_integer = 1
+        p.extend_from_slice(&0u16.to_be_bytes()); // media_rate_fraction = 0
+    }
+    let elst = full_box(b"elst", 0, 0, &p);
+    Some(box_wrap(b"edts", &elst))
+}
+
+fn build_video_stsd(
+    width: u16,
+    height: u16,
+    sps: &[u8],
+    pps: &[u8],
+    in_band_params: bool,
+) -> Vec<u8> {
     let avcc = build_avcc(sps, pps);
-    let mut avc1_p = Vec::new();
-    avc1_p.extend_from_slice(&[0u8; 6]); // reserved
-    avc1_p.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    avc1_p.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
-    avc1_p.extend_from_slice(&width.to_be_bytes());
-    avc1_p.extend_from_slice(&height.to_be_bytes());
-    avc1_p.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution 72 dpi
-    avc1_p.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution 72 dpi
-    avc1_p.extend_from_slice(&0u32.to_be_bytes()); // reserved
-    avc1_p.extend_from_slice(&1u16.to_be_bytes()); // frame_count
-    avc1_p.extend_from_slice(&[0u8; 32]); // compressorname
-    avc1_p.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
-    avc1_p.extend_from_slice(&0xffffu16.to_be_bytes()); // pre_defined = -1
-    avc1_p.extend_from_slice(&avcc);
-    let avc1 = box_wrap(b"avc1", &avc1_p);
+    let mut avc_p = Vec::new();
+    avc_p.extend_from_slice(&[0u8; 6]); // reserved
+    avc_p.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    avc_p.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
+    avc_p.extend_from_slice(&width.to_be_bytes());
+    avc_p.extend_from_slice(&height.to_be_bytes());
+    avc_p.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution 72 dpi
+    avc_p.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution 72 dpi
+    avc_p.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    avc_p.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+    avc_p.extend_from_slice(&[0u8; 32]); // compressorname
+    avc_p.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
+    avc_p.extend_from_slice(&0xffffu16.to_be_bytes()); // pre_defined = -1
+    avc_p.extend_from_slice(&avcc);
+    let sample_entry_tag = if in_band_params { b"avc3" } else { b"avc1" };
+    let avc_box = box_wrap(sample_entry_tag, &avc_p);
 
     let mut stsd_p = Vec::new();
     stsd_p.extend_from_slice(&1u32.to_be_bytes());
-    stsd_p.extend_from_slice(&avc1);
+    stsd_p.extend_from_slice(&avc_box);
     full_box(b"stsd", 0, 0, &stsd_p)
 }
 
@@ -706,7 +752,14 @@ fn build_audio_stsd(cfg: &AudioConfig) -> Vec<u8> {
     mp4a_p.extend_from_slice(&16u16.to_be_bytes()); // sampleSize
     mp4a_p.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
     mp4a_p.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    mp4a_p.extend_from_slice(&(cfg.sample_rate << 16).to_be_bytes()); // 16.16 fixed point
+    // 16.16 fixed-point samplerate; for rates > 65535 Hz (e.g. 88.2/96 kHz),
+    // avoid 16-bit shift overflow; decoders read true rate from esds + mdhd.
+    let sr_fixed = if cfg.sample_rate <= 0xffff {
+        cfg.sample_rate << 16
+    } else {
+        0
+    };
+    mp4a_p.extend_from_slice(&sr_fixed.to_be_bytes());
     mp4a_p.extend_from_slice(&esds);
     let mp4a = box_wrap(b"mp4a", &mp4a_p);
 
@@ -723,12 +776,17 @@ fn build_video_trak(
     height: u16,
     sps: &[u8],
     pps: &[u8],
+    in_band_params: bool,
+    delay_ms: u32,
+    media_time: i32,
     samples: &[VideoSample],
     offsets: &[u32],
 ) -> (Vec<u8>, u32) {
     let durations: Vec<u32> = samples.iter().map(|s| s.duration).collect();
     let total_ticks: u64 = durations.iter().map(|&d| u64::from(d)).sum();
-    let dur_ms = ((total_ticks * u64::from(MVHD_TIMESCALE)) / u64::from(VIDEO_TIMESCALE)) as u32;
+    let media_dur_ms =
+        ((total_ticks * u64::from(MVHD_TIMESCALE)) / u64::from(VIDEO_TIMESCALE)) as u32;
+    let tkhd_dur_ms = delay_ms.saturating_add(media_dur_ms);
     let sizes: Vec<u32> = samples.iter().map(|s| s.data.len() as u32).collect();
     let syncs: Vec<u32> = samples
         .iter()
@@ -740,7 +798,7 @@ fn build_video_trak(
     let has_ctts = ctts_vals.iter().any(|&v| v != 0);
 
     let mut stbl_p = Vec::new();
-    stbl_p.extend_from_slice(&build_video_stsd(width, height, sps, pps));
+    stbl_p.extend_from_slice(&build_video_stsd(width, height, sps, pps, in_band_params));
     stbl_p.extend_from_slice(&build_stts(&durations));
     if !syncs.is_empty() {
         stbl_p.extend_from_slice(&build_stss(&syncs));
@@ -767,20 +825,26 @@ fn build_video_trak(
     let mdia = box_wrap(b"mdia", &mdia_p);
 
     let mut trak_p = Vec::new();
-    trak_p.extend_from_slice(&build_tkhd(track_id, dur_ms, false, width, height));
+    trak_p.extend_from_slice(&build_tkhd(track_id, tkhd_dur_ms, false, width, height));
+    if let Some(edts) = build_edts(delay_ms, media_dur_ms, media_time) {
+        trak_p.extend_from_slice(&edts);
+    }
     trak_p.extend_from_slice(&mdia);
-    (box_wrap(b"trak", &trak_p), dur_ms)
+    (box_wrap(b"trak", &trak_p), tkhd_dur_ms)
 }
 
 fn build_audio_trak(
     track_id: u32,
     cfg: &AudioConfig,
+    delay_ms: u32,
     samples: &[AudioSample],
     offsets: &[u32],
 ) -> (Vec<u8>, u32) {
     let durations: Vec<u32> = samples.iter().map(|s| s.duration).collect();
     let total_ticks: u64 = durations.iter().map(|&d| u64::from(d)).sum();
-    let dur_ms = ((total_ticks * u64::from(MVHD_TIMESCALE)) / u64::from(cfg.sample_rate)) as u32;
+    let media_dur_ms =
+        ((total_ticks * u64::from(MVHD_TIMESCALE)) / u64::from(cfg.sample_rate)) as u32;
+    let tkhd_dur_ms = delay_ms.saturating_add(media_dur_ms);
     let sizes: Vec<u32> = samples.iter().map(|s| s.data.len() as u32).collect();
 
     let mut stbl_p = Vec::new();
@@ -805,18 +869,42 @@ fn build_audio_trak(
     let mdia = box_wrap(b"mdia", &mdia_p);
 
     let mut trak_p = Vec::new();
-    trak_p.extend_from_slice(&build_tkhd(track_id, dur_ms, true, 0, 0));
+    trak_p.extend_from_slice(&build_tkhd(track_id, tkhd_dur_ms, true, 0, 0));
+    if let Some(edts) = build_edts(delay_ms, media_dur_ms, 0) {
+        trak_p.extend_from_slice(&edts);
+    }
     trak_p.extend_from_slice(&mdia);
-    (box_wrap(b"trak", &trak_p), dur_ms)
+    (box_wrap(b"trak", &trak_p), tkhd_dur_ms)
+}
+
+fn unsupported_video_codec_name(stream_type: u8) -> Option<&'static str> {
+    match stream_type {
+        0x24 => Some("HEVC / H.265"),
+        0x02 => Some("MPEG-2 Video"),
+        0x01 => Some("MPEG-1 Video"),
+        0x10 => Some("MPEG-4 Part 2 Video"),
+        0xea => Some("VC-1 Video"),
+        _ => None,
+    }
+}
+
+fn unsupported_audio_codec_name(stream_type: u8) -> Option<&'static str> {
+    match stream_type {
+        0x03 | 0x04 => Some("MPEG-1/2 Audio (MP2/MP3)"),
+        0x11 => Some("AAC LATM"),
+        0x81 => Some("Dolby AC-3"),
+        0x87 => Some("Dolby E-AC-3"),
+        _ => None,
+    }
 }
 
 /// Remux an MPEG-TS byte buffer (H.264 + AAC) directly into a fast-start MP4
 /// without invoking FFmpeg.
 pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
     let mut pmt_pids: HashSet<u16> = HashSet::new();
-    let mut pid_types: HashMap<u16, u8> = HashMap::new();
+    let mut pid_types: BTreeMap<u16, u8> = BTreeMap::new();
     let mut active_pes: HashMap<u16, RawPes> = HashMap::new();
-    let mut finished_pes: HashMap<u16, Vec<RawPes>> = HashMap::new();
+    let mut finished_pes: BTreeMap<u16, Vec<RawPes>> = BTreeMap::new();
 
     for pkt in ts.chunks_exact(TS_PACKET_SIZE) {
         if pkt[0] != TS_SYNC {
@@ -850,17 +938,37 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
         finished_pes.entry(p).or_default().push(pes_pkt);
     }
 
-    // Select primary H.264 video PID and AAC audio PID.
+    // Deterministic PID selection via BTreeMap. Reject explicit unsupported video codecs in PMT.
     let video_pid = pid_types
         .iter()
         .find(|(_, &t)| t == 0x1b)
         .map(|(&p, _)| p)
         .or_else(|| {
+            if pid_types
+                .values()
+                .any(|&t| unsupported_video_codec_name(t).is_some())
+            {
+                return None;
+            }
             finished_pes
                 .iter()
-                .find(|(_, list)| list.first().is_some_and(|x| (0xe0..=0xef).contains(&x.stream_id)))
+                .find(|(&p, list)| {
+                    !pid_types.contains_key(&p)
+                        && list
+                            .first()
+                            .is_some_and(|x| (0xe0..=0xef).contains(&x.stream_id))
+                })
                 .map(|(&p, _)| p)
         });
+
+    if video_pid.is_none() {
+        if let Some(codec) = pid_types
+            .values()
+            .find_map(|&t| unsupported_video_codec_name(t))
+        {
+            return Err(RemuxError::UnsupportedCodec(codec));
+        }
+    }
 
     let audio_pid = pid_types
         .iter()
@@ -869,60 +977,78 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
         .or_else(|| {
             finished_pes
                 .iter()
-                .find(|(_, list)| list.first().is_some_and(|x| (0xc0..=0xdf).contains(&x.stream_id)))
+                .find(|(&p, list)| {
+                    !pid_types
+                        .get(&p)
+                        .is_some_and(|&t| unsupported_audio_codec_name(t).is_some())
+                        && list
+                            .first()
+                            .is_some_and(|x| (0xc0..=0xdf).contains(&x.stream_id))
+                })
                 .map(|(&p, _)| p)
         });
 
-    // Extract H.264 video samples.
+    // Extract H.264 video samples, detecting any mid-stream SPS/PPS changes (`avc3`).
     let mut sps: Option<Vec<u8>> = None;
     let mut pps: Option<Vec<u8>> = None;
+    let mut param_sets_changed = false;
     let mut video_samples: Vec<VideoSample> = Vec::new();
+    let mut first_video_dts_raw: Option<u64> = None;
     if let Some(vpid) = video_pid {
         if let Some(list) = finished_pes.get(&vpid) {
             let mut raw_dts: Vec<u64> = Vec::new();
             let mut raw_pts: Vec<u64> = Vec::new();
-            let mut raw_payloads: Vec<(Vec<u8>, bool)> = Vec::new();
+            // Store (nals_without_aud, is_sync) so we can decide avc1 vs avc3 after seeing all SPS/PPS.
+            let mut raw_au_nals: Vec<(Vec<&[u8]>, bool)> = Vec::new();
 
             for p in list {
                 let Some(pts) = p.pts else { continue };
                 let dts = p.dts.unwrap_or(pts);
-                let mut avcc = Vec::new();
+                let mut kept_nals: Vec<&[u8]> = Vec::new();
+                let mut has_vcl = false;
                 let mut is_sync = false;
                 for nal in split_annexb_nals(&p.es) {
                     let nal_type = nal[0] & 0x1f;
                     match nal_type {
                         7 => {
-                            if sps.is_none() {
-                                sps = Some(nal.to_vec());
+                            match &sps {
+                                None => sps = Some(nal.to_vec()),
+                                Some(init) if init.as_slice() != nal => param_sets_changed = true,
+                                _ => {}
                             }
+                            kept_nals.push(nal);
                         }
                         8 => {
-                            if pps.is_none() {
-                                pps = Some(nal.to_vec());
+                            match &pps {
+                                None => pps = Some(nal.to_vec()),
+                                Some(init) if init.as_slice() != nal => param_sets_changed = true,
+                                _ => {}
                             }
+                            kept_nals.push(nal);
                         }
                         9 => {} // skip AUD
                         _ => {
                             if nal_type == 5 {
                                 is_sync = true;
                             }
-                            avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                            avcc.extend_from_slice(nal);
+                            has_vcl = true;
+                            kept_nals.push(nal);
                         }
                     }
                 }
-                if !avcc.is_empty() {
+                if has_vcl {
                     raw_dts.push(dts);
                     raw_pts.push(pts);
-                    raw_payloads.push((avcc, is_sync));
+                    raw_au_nals.push((kept_nals, is_sync));
                 }
             }
 
-            if !raw_payloads.is_empty() {
+            if !raw_au_nals.is_empty() {
+                first_video_dts_raw = Some(raw_dts[0]);
                 let mono_dts = unwrap_monotonic(&raw_dts);
-                let mut durations: Vec<u32> = Vec::with_capacity(raw_payloads.len());
-                for i in 0..raw_payloads.len() {
-                    let d = if i + 1 < raw_payloads.len() {
+                let mut durations: Vec<u32> = Vec::with_capacity(raw_au_nals.len());
+                for i in 0..raw_au_nals.len() {
+                    let d = if i + 1 < raw_au_nals.len() {
                         (mono_dts[i + 1] - mono_dts[i]).max(1) as u32
                     } else if let Some(&prev_d) = durations.last() {
                         prev_d
@@ -931,7 +1057,17 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
                     };
                     durations.push(d);
                 }
-                for (i, (avcc, is_sync)) in raw_payloads.into_iter().enumerate() {
+                for (i, (nals, is_sync)) in raw_au_nals.into_iter().enumerate() {
+                    let mut avcc = Vec::new();
+                    for nal in nals {
+                        let nal_type = nal[0] & 0x1f;
+                        // Strip SPS/PPS in avc1 mode; keep them in-band in avc3 mode!
+                        if !param_sets_changed && (nal_type == 7 || nal_type == 8) {
+                            continue;
+                        }
+                        avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                        avcc.extend_from_slice(nal);
+                    }
                     let ct_off = signed_delta33(raw_dts[i], raw_pts[i]);
                     video_samples.push(VideoSample {
                         data: avcc,
@@ -945,37 +1081,64 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
         }
     }
 
-    // Extract AAC ADTS audio samples.
+    // Extract AAC ADTS audio samples with cross-PES carry buffer so straddling frames are preserved.
     let mut audio_cfg: Option<AudioConfig> = None;
     let mut audio_samples: Vec<AudioSample> = Vec::new();
+    let mut first_audio_pts_raw: Option<u64> = None;
     if let Some(apid) = audio_pid {
         if let Some(list) = finished_pes.get(&apid) {
-            let mut raw_pes_pts: Vec<u64> = Vec::new();
-            let mut per_pes_frames: Vec<Vec<(AudioConfig, Vec<u8>)>> = Vec::new();
+            let mut carry: Vec<u8> = Vec::new();
+            let mut last_pes_pts_raw: Option<u64> = None;
+            let mut cur_mono_pts = 0i64;
+            let mut last_emitted_pts = 0i64;
+            let mut has_emitted = false;
+
             for p in list {
                 let Some(pts) = p.pts else { continue };
-                let frames = parse_adts_frames(&p.es);
-                if !frames.is_empty() {
+                if let Some(prev_raw) = last_pes_pts_raw {
+                    cur_mono_pts += signed_delta33(prev_raw, pts);
+                } else {
+                    first_audio_pts_raw = Some(pts);
+                    cur_mono_pts = 0;
+                }
+                last_pes_pts_raw = Some(pts);
+
+                let carry_len = carry.len();
+                carry.extend_from_slice(&p.es);
+                let (frames, consumed) = parse_adts_frames_streaming(&carry);
+                if consumed > 0 {
+                    carry.drain(..consumed);
+                }
+                if carry.len() > 16 * 1024 {
+                    carry.clear();
+                }
+
+                let mut pes_local_idx = 0usize;
+                for (start_off, cfg, raw_aac) in frames {
                     if audio_cfg.is_none() {
-                        audio_cfg = Some(frames[0].0.clone());
+                        audio_cfg = Some(cfg.clone());
                     }
-                    raw_pes_pts.push(pts);
-                    per_pes_frames.push(frames);
+                    let sr = f64::from(audio_cfg.as_ref().unwrap().sample_rate);
+                    let frame_90k = (1024f64 * 90_000f64) / sr;
+                    let sample_pts = if start_off < carry_len && has_emitted {
+                        // Frame started in previous PES carry; continue smoothly.
+                        last_emitted_pts + frame_90k.round() as i64
+                    } else {
+                        let t = cur_mono_pts + ((pes_local_idx as f64) * frame_90k).round() as i64;
+                        pes_local_idx += 1;
+                        t
+                    };
+                    last_emitted_pts = sample_pts;
+                    has_emitted = true;
+                    audio_samples.push(AudioSample {
+                        data: raw_aac,
+                        pts_90k: sample_pts,
+                        duration: 1024,
+                    });
                 }
             }
+
             if let Some(ref cfg) = audio_cfg {
-                let mono_pts = unwrap_monotonic(&raw_pes_pts);
-                let frame_90k = (1024f64 * 90_000f64) / f64::from(cfg.sample_rate);
-                for (p_idx, frames) in per_pes_frames.into_iter().enumerate() {
-                    let base_pts = mono_pts[p_idx];
-                    for (f_idx, (_c, raw_aac)) in frames.into_iter().enumerate() {
-                        audio_samples.push(AudioSample {
-                            data: raw_aac,
-                            pts_90k: base_pts + ((f_idx as f64) * frame_90k).round() as i64,
-                            duration: 1024,
-                        });
-                    }
-                }
                 // Reflect genuine audio timestamp gaps (> 1 frame) while snapping
                 // sub-sample 90 kHz rounding jitter to exact 1024 samples.
                 let sr = f64::from(cfg.sample_rate);
@@ -991,6 +1154,12 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
     }
 
     if video_samples.is_empty() && audio_samples.is_empty() {
+        if let Some(codec) = pid_types
+            .values()
+            .find_map(|&t| unsupported_audio_codec_name(t))
+        {
+            return Err(RemuxError::UnsupportedCodec(codec));
+        }
         return Err(RemuxError::NoMediaTracks);
     }
     if !video_samples.is_empty() && (sps.is_none() || pps.is_none()) {
@@ -1000,13 +1169,37 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
         return Err(RemuxError::MissingAudioConfig);
     }
 
+    // Preserve A/V lip-sync via common stream origin + ISO BMFF `edts`/`elst`.
+    let video_media_time: i32 = video_samples
+        .iter()
+        .take(16)
+        .map(|s| s.pts)
+        .min()
+        .unwrap_or(0)
+        .max(0) as i32;
+    let mut video_delay_ms = 0u32;
+    let mut audio_delay_ms = 0u32;
+    let mut audio_interleave_shift_90k = 0i64;
+    if let (Some(v_dts0), Some(a_pts0)) = (first_video_dts_raw, first_audio_pts_raw) {
+        let v_pres0 = wrap33(v_dts0.wrapping_add(video_media_time as u64));
+        let av_offset_90k = signed_delta33(v_pres0, a_pts0);
+        audio_interleave_shift_90k = av_offset_90k;
+        if av_offset_90k > 90 {
+            audio_delay_ms = ((av_offset_90k as u64) * u64::from(MVHD_TIMESCALE)
+                / u64::from(VIDEO_TIMESCALE)) as u32;
+        } else if av_offset_90k < -90 {
+            video_delay_ms = (((-av_offset_90k) as u64) * u64::from(MVHD_TIMESCALE)
+                / u64::from(VIDEO_TIMESCALE)) as u32;
+        }
+    }
+
     let (width, height) = if let Some(ref sps_bytes) = sps {
         parse_sps_dimensions(sps_bytes).unwrap_or((320, 240))
     } else {
         (0, 0)
     };
 
-    // Interleave sample bytes into `mdat` sorted by decode timestamp (90 kHz).
+    // Interleave sample bytes into `mdat` sorted by common-origin decode timestamp (90 kHz).
     #[derive(Clone, Copy)]
     enum TrackKind {
         Video(usize),
@@ -1018,7 +1211,7 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
         order.push((s.dts, TrackKind::Video(i)));
     }
     for (i, s) in audio_samples.iter().enumerate() {
-        order.push((s.pts_90k, TrackKind::Audio(i)));
+        order.push((s.pts_90k + audio_interleave_shift_90k, TrackKind::Audio(i)));
     }
     order.sort_by_key(|&(ts, _)| ts);
 
@@ -1053,6 +1246,9 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
                 height,
                 sps.as_deref().unwrap(),
                 pps.as_deref().unwrap(),
+                param_sets_changed,
+                video_delay_ms,
+                video_media_time,
                 &video_samples,
                 &v_offs,
             );
@@ -1065,6 +1261,7 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
             let (trak, dur) = build_audio_trak(
                 next_id,
                 audio_cfg.as_ref().unwrap(),
+                audio_delay_ms,
                 &audio_samples,
                 &a_offs,
             );
@@ -1094,6 +1291,263 @@ pub fn remux_ts_to_mp4(ts: &[u8]) -> Result<Vec<u8>, RemuxError> {
     out.extend_from_slice(&moov);
     out.extend_from_slice(&mdat);
     Ok(out)
+}
+
+/// Cryptographic proof that a timestamp repair left every media frame's encoded
+/// elementary-stream payload 100% bit-identical and only rewrote timestamp fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutopsyProof {
+    pub packets_total: usize,
+    pub packets_modified: usize,
+    pub bytes_total: usize,
+    pub bytes_changed: usize,
+    pub video_frames_total: usize,
+    pub video_frames_identical: usize,
+    pub audio_frames_total: usize,
+    pub audio_frames_identical: usize,
+    pub video_digest_before: String,
+    pub video_digest_after: String,
+    pub only_timestamps_modified: bool,
+    pub all_payloads_identical: bool,
+}
+
+fn descriptors_indicate_ac3_remux(buf: &[u8], start: usize, end: usize) -> bool {
+    let mut pos = start;
+    while pos + 2 <= end {
+        let tag = buf[pos];
+        let dlen = buf[pos + 1] as usize;
+        if pos + 2 + dlen > end {
+            break;
+        }
+        if tag == 0x6a || tag == 0x7a {
+            return true;
+        }
+        if tag == 0x05 && dlen >= 4 {
+            let reg = &buf[pos + 2..pos + 6];
+            if reg == b"AC-3" || reg == b"EAC3" {
+                return true;
+            }
+        }
+        pos += 2 + dlen;
+    }
+    false
+}
+
+fn parse_pmt_ac3_pids(pkt: &[u8], off: usize, ac3_pids: &mut HashSet<u16>) {
+    if off >= TS_PACKET_SIZE {
+        return;
+    }
+    let sec = off + 1 + pkt[off] as usize;
+    if sec + 3 > TS_PACKET_SIZE || pkt[sec] != 0x02 || (pkt[sec + 1] & 0x80) == 0 {
+        return;
+    }
+    let sec_len = (((pkt[sec + 1] & 0x0f) as usize) << 8) | pkt[sec + 2] as usize;
+    let sec_end = sec + 3 + sec_len;
+    if sec_len < 13 || sec_end > TS_PACKET_SIZE {
+        return;
+    }
+    let body_end = sec_end - 4;
+    if sec + 12 > body_end {
+        return;
+    }
+    let prog_info = (((pkt[sec + 10] & 0x0f) as usize) << 8) | pkt[sec + 11] as usize;
+    let mut pos = sec + 12 + prog_info;
+    while pos + 5 <= body_end {
+        let stype = pkt[pos];
+        let epid = ((u16::from(pkt[pos + 1] & 0x1f)) << 8) | u16::from(pkt[pos + 2]);
+        let es_len = (((pkt[pos + 3] & 0x0f) as usize) << 8) | (pkt[pos + 4] as usize);
+        let d_start = pos + 5;
+        let d_end = d_start + es_len;
+        if d_end > body_end {
+            break;
+        }
+        let is_ac3 = stype == 0x81
+            || stype == 0x87
+            || (stype == 0x06 && descriptors_indicate_ac3_remux(pkt, d_start, d_end));
+        if is_ac3 {
+            ac3_pids.insert(epid);
+        } else {
+            ac3_pids.remove(&epid);
+        }
+        pos = d_end;
+    }
+}
+
+fn packet_diff_only_timestamps(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != TS_PACKET_SIZE || b.len() != TS_PACKET_SIZE || a[0] != TS_SYNC || b[0] != TS_SYNC {
+        return false;
+    }
+    let mut allowed = [false; TS_PACKET_SIZE];
+    // Allowed PCR base bytes (6..=10, preserving lower 7 bits of byte 10)
+    let afc = (a[3] >> 4) & 0x03;
+    if (afc == 2 || afc == 3) && (a[4] as usize) >= 7 && (a[5] & 0x10) != 0 {
+        for slot in &mut allowed[6..11] {
+            *slot = true;
+        }
+        if (a[10] & 0x7f) != (b[10] & 0x7f) {
+            return false;
+        }
+    }
+    // Allowed PES PTS/DTS timestamp bytes
+    let pusi = (a[1] & 0x40) != 0;
+    if pusi {
+        if let Some(off) = payload_offset(a) {
+            if off + 9 <= TS_PACKET_SIZE
+                && a[off] == 0x00
+                && a[off + 1] == 0x00
+                && a[off + 2] == 0x01
+                && pes::has_optional_pes_header(a[off + 3])
+            {
+                let pts_dts_flags = (a[off + 7] >> 6) & 0x03;
+                let hdr_len = a[off + 8] as usize;
+                let data_start = off + 9;
+                if data_start + hdr_len <= TS_PACKET_SIZE {
+                    let ts_bytes = match pts_dts_flags {
+                        0x02 if hdr_len >= 5 => 5,
+                        0x03 if hdr_len >= 10 => 10,
+                        _ => 0,
+                    };
+                    for slot in &mut allowed[data_start..data_start + ts_bytes] {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..TS_PACKET_SIZE {
+        if a[i] != b[i] && !allowed[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_es_hashes(ts: &[u8]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    let mut pmt_pids: HashSet<u16> = HashSet::new();
+    let mut ac3_pids: HashSet<u16> = HashSet::new();
+    let mut active: HashMap<u16, (u8, bool, Vec<u8>)> = HashMap::new();
+    let mut finished_v: Vec<[u8; 32]> = Vec::new();
+    let mut finished_a: Vec<[u8; 32]> = Vec::new();
+
+    let flush_one = |sid: u8, is_ac3: bool, es: &[u8], fv: &mut Vec<[u8; 32]>, fa: &mut Vec<[u8; 32]>| {
+        if (0xe0..=0xef).contains(&sid) {
+            fv.push(sha256(es));
+        } else if (0xc0..=0xdf).contains(&sid) || (sid == 0xbd && is_ac3) {
+            fa.push(sha256(es));
+        }
+    };
+
+    for pkt in ts.chunks_exact(TS_PACKET_SIZE) {
+        if pkt[0] != TS_SYNC {
+            continue;
+        }
+        let pkt_pid = pid(pkt);
+        let pusi = (pkt[1] & 0x40) != 0;
+        let Some(off) = payload_offset(pkt) else {
+            continue;
+        };
+        if pusi && pkt_pid == 0x0000 {
+            parse_pat(pkt, off, &mut pmt_pids);
+            continue;
+        }
+        if pusi && pmt_pids.contains(&pkt_pid) {
+            parse_pmt_ac3_pids(pkt, off, &mut ac3_pids);
+            continue;
+        }
+        if pusi {
+            if let Some((prev_sid, prev_ac3, prev_es)) = active.remove(&pkt_pid) {
+                flush_one(prev_sid, prev_ac3, &prev_es, &mut finished_v, &mut finished_a);
+            }
+            if let Some(pes_pkt) = start_pes(&pkt[off..]) {
+                let is_ac3 = pes_pkt.stream_id == 0xbd && ac3_pids.contains(&pkt_pid);
+                if (0xe0..=0xef).contains(&pes_pkt.stream_id)
+                    || (0xc0..=0xdf).contains(&pes_pkt.stream_id)
+                    || is_ac3
+                {
+                    active.insert(pkt_pid, (pes_pkt.stream_id, is_ac3, pes_pkt.es));
+                }
+            }
+        } else if let Some((_, _, cur_es)) = active.get_mut(&pkt_pid) {
+            cur_es.extend_from_slice(&pkt[off..]);
+        }
+    }
+    let mut rem: Vec<(u16, (u8, bool, Vec<u8>))> = active.into_iter().collect();
+    rem.sort_by_key(|&(p, _)| p);
+    for (_, (sid, is_ac3, es)) in rem {
+        flush_one(sid, is_ac3, &es, &mut finished_v, &mut finished_a);
+    }
+    (finished_v, finished_a)
+}
+
+fn aggregate_digest_hex(hashes: &[[u8; 32]]) -> String {
+    let mut buf = Vec::with_capacity(hashes.len() * 32);
+    for h in hashes {
+        buf.extend_from_slice(h);
+    }
+    hex_encode(&sha256(&buf))
+}
+
+/// Compare elementary-stream frame payloads (post-PES-header bytes) before vs.
+/// after `tsfix` via per-frame SHA-256 and verify that every modified byte lies
+/// strictly inside a PTS, DTS, or PCR base field.
+pub fn autopsy_repair_proof(before_ts: &[u8], after_ts: &[u8]) -> AutopsyProof {
+    let packets_total = before_ts.len().min(after_ts.len()) / TS_PACKET_SIZE;
+    let mut packets_modified = 0usize;
+    let mut bytes_changed = before_ts.len().abs_diff(after_ts.len());
+    let mut only_timestamps_modified = before_ts.len() == after_ts.len();
+    for i in 0..packets_total {
+        let a = &before_ts[i * TS_PACKET_SIZE..(i + 1) * TS_PACKET_SIZE];
+        let b = &after_ts[i * TS_PACKET_SIZE..(i + 1) * TS_PACKET_SIZE];
+        if a != b {
+            packets_modified += 1;
+            if !packet_diff_only_timestamps(a, b) {
+                only_timestamps_modified = false;
+            }
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                if x != y {
+                    bytes_changed += 1;
+                }
+            }
+        }
+    }
+    // Check any trailing non-aligned bytes
+    let tail_start = packets_total * TS_PACKET_SIZE;
+    if before_ts.get(tail_start..) != after_ts.get(tail_start..) {
+        only_timestamps_modified = false;
+    }
+
+    let (v_before, a_before) = extract_es_hashes(before_ts);
+    let (v_after, a_after) = extract_es_hashes(after_ts);
+    let video_frames_identical = v_before
+        .iter()
+        .zip(v_after.iter())
+        .filter(|(x, y)| x == y)
+        .count();
+    let audio_frames_identical = a_before
+        .iter()
+        .zip(a_after.iter())
+        .filter(|(x, y)| x == y)
+        .count();
+    let video_frames_total = v_before.len().max(v_after.len());
+    let audio_frames_total = a_before.len().max(a_after.len());
+    let all_payloads_identical = video_frames_total == video_frames_identical
+        && audio_frames_total == audio_frames_identical
+        && (video_frames_total + audio_frames_total) > 0;
+
+    AutopsyProof {
+        packets_total,
+        packets_modified,
+        bytes_total: before_ts.len(),
+        bytes_changed,
+        video_frames_total,
+        video_frames_identical,
+        audio_frames_total,
+        audio_frames_identical,
+        video_digest_before: aggregate_digest_hex(&v_before),
+        video_digest_after: aggregate_digest_hex(&v_after),
+        only_timestamps_modified,
+        all_payloads_identical,
+    }
 }
 
 /// Repair timestamp jumps in memory with `tsfix`, then remux directly to a
@@ -1189,5 +1643,139 @@ mod tests {
         assert!(mp4.windows(4).any(|w| w == b"avcC"));
         assert!(mp4.windows(4).any(|w| w == b"esds"));
         assert!(mp4.windows(4).any(|w| w == b"mdat"));
+    }
+
+    #[test]
+    fn remux_preserves_av_offset_via_edts_elst_and_handles_straddling_adts() {
+        let sps: &[u8] = &[0x67, 0x42, 0xc0, 0x15, 0xd9, 0x01, 0x41, 0xfb, 0x01, 0x10];
+        let pps: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+        let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+        let mut video_es = Vec::new();
+        for nal in [sps, pps, idr] {
+            video_es.extend_from_slice(&[0, 0, 0, 1]);
+            video_es.extend_from_slice(nal);
+        }
+        let frame_len = 11usize;
+        let adts: [u8; 11] = [
+            0xff,
+            0xf1,
+            (1 << 6) | (4 << 2),
+            (1 << 6) | ((frame_len >> 11) as u8 & 0x03),
+            ((frame_len >> 3) & 0xff) as u8,
+            (((frame_len & 0x07) as u8) << 5) | 0x1f,
+            0xfc,
+            0x21,
+            0x10,
+            0x04,
+            0x60,
+        ];
+        // Split one ADTS frame across two PES packets (5 bytes then 6 bytes + full frame)
+        let mut ts = Vec::new();
+        for i in 0..3u64 {
+            ts.extend_from_slice(&make_ts_pes_packet(
+                0x100,
+                i as u8,
+                0xe0,
+                90_000 + i * 3600,
+                &video_es,
+            ));
+        }
+        // Audio starts 45,000 ticks (500 ms) after video
+        ts.extend_from_slice(&make_ts_pes_packet(0x101, 0, 0xc0, 135_000, &adts[..5]));
+        let mut second_audio = Vec::new();
+        second_audio.extend_from_slice(&adts[5..]);
+        second_audio.extend_from_slice(&adts);
+        ts.extend_from_slice(&make_ts_pes_packet(0x101, 1, 0xc0, 137_090, &second_audio));
+
+        let mp4 = remux_ts_to_mp4(&ts).unwrap();
+        assert!(mp4.windows(4).any(|w| w == b"edts"));
+        assert!(mp4.windows(4).any(|w| w == b"elst"));
+    }
+
+    #[test]
+    fn remux_switches_to_avc3_on_midstream_sps_change() {
+        let sps1: &[u8] = &[0x67, 0x42, 0xc0, 0x15, 0xd9, 0x01, 0x41, 0xfb, 0x01, 0x10];
+        let sps2: &[u8] = &[0x67, 0x42, 0xc0, 0x1e, 0xd9, 0x00, 0xa0, 0x2f, 0xf9, 0x61];
+        let pps: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+        let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0x10];
+
+        let build_au = |s: &[u8]| {
+            let mut v = Vec::new();
+            for nal in [s, pps, idr] {
+                v.extend_from_slice(&[0, 0, 0, 1]);
+                v.extend_from_slice(nal);
+            }
+            v
+        };
+        let mut ts = Vec::new();
+        ts.extend_from_slice(&make_ts_pes_packet(0x100, 0, 0xe0, 90_000, &build_au(sps1)));
+        ts.extend_from_slice(&make_ts_pes_packet(0x100, 1, 0xe0, 93_600, &build_au(sps2)));
+
+        let mp4 = remux_ts_to_mp4(&ts).unwrap();
+        assert!(mp4.windows(4).any(|w| w == b"avc3"));
+        // Verify new SPS bytes remain in-band inside mdat.
+        assert!(mp4.windows(sps2.len()).any(|w| w == sps2));
+    }
+
+    #[test]
+    fn remux_reports_unsupported_codec_for_hevc_pmt() {
+        let mut pat = [0xffu8; 188];
+        pat[0] = TS_SYNC;
+        pat[1] = 0x40;
+        pat[2] = 0x00;
+        pat[3] = 0x10;
+        pat[4] = 0x00;
+        let pat_sec: &[u8] = &[
+            0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xf0, 0x00, 0, 0, 0, 0,
+        ];
+        pat[5..5 + pat_sec.len()].copy_from_slice(pat_sec);
+
+        let mut pmt = [0xffu8; 188];
+        pmt[0] = TS_SYNC;
+        pmt[1] = 0x50;
+        pmt[2] = 0x00;
+        pmt[3] = 0x10;
+        pmt[4] = 0x00;
+        let pmt_sec: &[u8] = &[
+            0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00,
+            0x24, 0xe1, 0x00, 0xf0, 0x00, // stream_type 0x24 = HEVC on PID 0x100
+            0, 0, 0, 0,
+        ];
+        pmt[5..5 + pmt_sec.len()].copy_from_slice(pmt_sec);
+
+        let mut ts = Vec::new();
+        ts.extend_from_slice(&pat);
+        ts.extend_from_slice(&pmt);
+        ts.extend_from_slice(&make_ts_pes_packet(0x100, 0, 0xe0, 90_000, &[0, 0, 0, 1, 0x40, 0x01]));
+        assert_eq!(
+            remux_ts_to_mp4(&ts),
+            Err(RemuxError::UnsupportedCodec("HEVC / H.265"))
+        );
+    }
+
+    #[test]
+    fn autopsy_proof_verifies_payloads_bit_identical_after_tsfix() {
+        let es = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xaa, 0xbb, 0xcc];
+        let mut raw = Vec::new();
+        for i in 0..6u64 {
+            let pts = 90_000 + i * 3600 + if i >= 3 { 540_000 } else { 0 };
+            raw.extend_from_slice(&make_ts_pes_packet(0x100, i as u8, 0xe0, pts, &es));
+        }
+        let mut fixed = raw.clone();
+        fix_timestamps(&mut fixed).unwrap();
+        let proof = autopsy_repair_proof(&raw, &fixed);
+        assert!(proof.all_payloads_identical);
+        assert!(proof.only_timestamps_modified);
+        assert_eq!(proof.video_frames_total, 6);
+        assert_eq!(proof.video_frames_identical, 6);
+        assert_eq!(proof.video_digest_before, proof.video_digest_after);
+        assert!(proof.bytes_changed > 0);
+        assert_eq!(proof.packets_modified, 3);
+
+        // Tampering a non-timestamp header byte (continuity counter) must flip only_timestamps_modified to false!
+        let mut tampered = fixed.clone();
+        tampered[3] ^= 0x01;
+        let bad = autopsy_repair_proof(&raw, &tampered);
+        assert!(!bad.only_timestamps_modified);
     }
 }

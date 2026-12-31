@@ -370,6 +370,8 @@ class TsFixer:
 
     def __init__(self) -> None:
         self._offset = 0
+        self._applied: Dict[int, int] = {}
+        self._video_pid: Optional[int] = None
         self._recent_steps: Dict[int, Deque[int]] = {}
         self._prev_out: Dict[int, int] = {}
         self._pmt_pids: Set[int] = set()
@@ -377,6 +379,13 @@ class TsFixer:
         self._prev_cc: Dict[int, int] = {}
         self._carry = bytearray()
         self.stats = TsFixStats()
+
+    def reset_cadence_keeping_offset(self) -> None:
+        """Carry current offset(s) and PAT/PMT metadata across an unfillable gap."""
+        self._prev_out.clear()
+        self._recent_steps.clear()
+        self._prev_cc.clear()
+        self._carry.clear()
 
     def _track_continuity(self, buf: bytearray, base: int, pid: int) -> None:
         if pid == TS_NULL_PID:
@@ -425,36 +434,58 @@ class TsFixer:
                     if parsed is not None:
                         pts, dts, pts_off, dts_off, timeline = parsed
                         self.stats.pes_timestamps += 1
-                        corrected = (timeline - self._offset) % PTS_MOD
-                        if _detects_jumps(
-                            buf[payload + 3], pid, self._audio_private_pids
+                        stream_id = buf[payload + 3]
+                        if (
+                            self._video_pid is not None
+                            and self._video_pid in self._applied
                         ):
+                            own = self._applied[self._video_pid]
+                        else:
+                            own = self._offset
+                        if _detects_jumps(
+                            stream_id, pid, self._audio_private_pids
+                        ):
+                            if (
+                                self._video_pid is None
+                                and _VIDEO_STREAM_ID_MIN <= stream_id <= _VIDEO_STREAM_ID_MAX
+                            ):
+                                self._video_pid = pid
+                            own = self._applied.get(pid, self._offset)
                             if pid in self._prev_out:
-                                step = (corrected - self._prev_out[pid]) % PTS_MOD
-                                step_signed = _signed_delta(
-                                    self._prev_out[pid], corrected
-                                )
+                                prev = self._prev_out[pid]
+                                corrected = (timeline - own) % PTS_MOD
+                                step = (corrected - prev) % PTS_MOD
+                                step_signed = _signed_delta(prev, corrected)
                                 if _is_jump(step_signed, pid, self._recent_steps):
-                                    typ = _typical_for(pid, self._recent_steps)
-                                    self._offset = (
-                                        self._offset + step - typ
-                                    ) % PTS_MOD
-                                    corrected = (timeline - self._offset) % PTS_MOD
-                                    self.stats.jumps += 1
+                                    shared_step = _signed_delta(
+                                        prev, (timeline - self._offset) % PTS_MOD
+                                    )
+                                    if not _is_jump(
+                                        shared_step, pid, self._recent_steps
+                                    ):
+                                        own = self._offset
+                                    else:
+                                        typ = _typical_for(
+                                            pid, self._recent_steps
+                                        )
+                                        own = (own + step - typ) % PTS_MOD
+                                        self._offset = own
+                                        self.stats.jumps += 1
                                 elif step_signed > 0:
                                     bucket = self._recent_steps.get(pid)
                                     if bucket is None:
                                         bucket = deque(maxlen=_RECENT_STEPS)
                                         self._recent_steps[pid] = bucket
                                     bucket.append(step_signed)
-                            self._prev_out[pid] = corrected
+                            self._applied[pid] = own
+                            self._prev_out[pid] = (timeline - own) % PTS_MOD
 
                         if pts is not None and pts_off is not None:
                             pts_prefix = _pts_prefix(buf, pts_off)
                             _write_pts(
                                 buf,
                                 pts_off,
-                                (pts - self._offset) % PTS_MOD,
+                                (pts - own) % PTS_MOD,
                                 pts_prefix,
                             )
                         if dts is not None and dts_off is not None:
@@ -462,14 +493,20 @@ class TsFixer:
                             _write_pts(
                                 buf,
                                 dts_off,
-                                (dts - self._offset) % PTS_MOD,
+                                (dts - own) % PTS_MOD,
                                 dts_prefix,
                             )
 
         pcr_off = _pcr_offset(buf, base)
         if pcr_off is not None and pcr_off + 6 <= packet_end:
             pcr_base = _read_pcr_base(buf, pcr_off)
-            _write_pcr_base(buf, pcr_off, (pcr_base - self._offset) % PTS_MOD)
+            if pid in self._applied:
+                pcr_apply = self._applied[pid]
+            elif self._video_pid is not None and self._video_pid in self._applied:
+                pcr_apply = self._applied[self._video_pid]
+            else:
+                pcr_apply = self._offset
+            _write_pcr_base(buf, pcr_off, (pcr_base - pcr_apply) % PTS_MOD)
             self.stats.pcrs_adjusted += 1
 
         self.stats.final_offset = self._offset

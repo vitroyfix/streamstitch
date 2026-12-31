@@ -264,6 +264,64 @@ class TestStreamChaosAndLens(unittest.TestCase):
                     rep["estimatedDroppedPackets"], py_audit["estimated_dropped_packets"]
                 )
 
+    def test_invalid_or_empty_input_fails_audit_across_all_languages(self) -> None:
+        cases = {
+            "empty.ts": b"",
+            "zeros.ts": b"\x00" * (188 * 10),
+            "html.ts": b"<html><body>404 Not Found</body></html>" * 10,
+        }
+        with tempfile.TemporaryDirectory(prefix="streamstitch_audit_invalid_") as tmp:
+            tmp_dir = Path(tmp)
+            for name, data in cases.items():
+                p = tmp_dir / name
+                p.write_bytes(data)
+                rep = audit.audit_mpegts(data)
+                self.assertEqual(rep["verdict"], "invalid_stream", name)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(audit.main([str(p), "--strict"]), 1, name)
+
+                if INSPECT_RUST.is_file():
+                    proc = subprocess.run(
+                        [str(INSPECT_RUST), "--audit", "--strict", str(p)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(proc.returncode, 1, f"Rust strict should fail on {name}")
+                    self.assertIn("verdict=invalid_stream", proc.stdout)
+
+            if shutil.which("node"):
+                runner = tmp_dir / "invalid_ts.ts"
+                runner.write_text(
+                    textwrap.dedent(
+                        f"""\
+                        import {{ readFileSync }} from "node:fs";
+                        import {{ auditMpegTs, evaluateAuditPolicy }} from "{STREAM_UTILS.resolve().as_posix()}";
+
+                        for (const path of process.argv.slice(2)) {{
+                          const rep = auditMpegTs(new Uint8Array(readFileSync(path)));
+                          const failures = evaluateAuditPolicy(rep, {{ strict: true }});
+                          if (rep.verdict !== "invalid_stream" || failures.length === 0) {{
+                            console.error("Unexpected pass on", path, rep, failures);
+                            process.exit(1);
+                          }}
+                        }}
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [
+                        "node",
+                        "--experimental-strip-types",
+                        str(runner),
+                        *[str(tmp_dir / n) for n in cases],
+                    ],
+                    capture_output=True,
+                    text=True,
+                    cwd=str(ROOT),
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -115,6 +115,11 @@ export async function loadStreamstitchWasm(source = "/wasm/stream_wasm.wasm") {
       return JSON.parse(textDecoder.decode(jsonBytes));
     },
 
+    tsAutopsy(beforeTsBytes, afterTsBytes) {
+      const jsonBytes = callWithBuffers(ex.wasm_ts_autopsy_json, [beforeTsBytes, afterTsBytes]);
+      return JSON.parse(textDecoder.decode(jsonBytes));
+    },
+
     tsTimeline(tsBytes) {
       const jsonBytes = callWithBytes(ex.wasm_ts_timeline_json, tsBytes);
       return JSON.parse(textDecoder.decode(jsonBytes));
@@ -147,9 +152,14 @@ export async function loadStreamstitchWasm(source = "/wasm/stream_wasm.wasm") {
     },
 
     vaultPack(dataBytes, passphrase = "", width = 240) {
+      let salt = new Uint8Array(0);
+      if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+        salt = new Uint8Array(12);
+        globalThis.crypto.getRandomValues(salt);
+      }
       return callWithBuffers(
         ex.wasm_vault_pack,
-        [dataBytes, textEncoder.encode(passphrase)],
+        [dataBytes, textEncoder.encode(passphrase), salt],
         width >>> 0,
       );
     },
@@ -169,10 +179,16 @@ export async function loadStreamstitchWasm(source = "/wasm/stream_wasm.wasm") {
     },
 
     stegoEmbed(coverPngBytes, message, passphrase = "") {
+      let salt = new Uint8Array(0);
+      if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+        salt = new Uint8Array(12);
+        globalThis.crypto.getRandomValues(salt);
+      }
       return callWithBuffers(ex.wasm_stego_embed, [
         coverPngBytes,
         textEncoder.encode(message),
         textEncoder.encode(passphrase),
+        salt,
       ]);
     },
 

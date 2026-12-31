@@ -8,7 +8,7 @@ fixtures:
 wasm:
 	cargo build -p stream-wasm --target wasm32-unknown-unknown --release
 
-# Serve the local-first StreamDoctor Web Studio (http://127.0.0.1:8080)
+# Serve the local-first Streamstitch Studio (http://127.0.0.1:8080)
 web: wasm
 	python3 web/serve.py
 

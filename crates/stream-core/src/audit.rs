@@ -50,6 +50,7 @@ pub enum FindingKind {
     BackwardJump,
     PcrJump,
     ContinuityGap,
+    InvalidSync,
 }
 
 impl FindingKind {
@@ -59,6 +60,7 @@ impl FindingKind {
             FindingKind::BackwardJump => "backward_jump",
             FindingKind::PcrJump => "pcr_jump",
             FindingKind::ContinuityGap => "continuity_gap",
+            FindingKind::InvalidSync => "invalid_sync",
         }
     }
 }
@@ -93,6 +95,7 @@ pub struct PidAudit {
 pub enum AuditVerdict {
     Clean,
     AnomaliesDetected,
+    InvalidStream,
 }
 
 impl AuditVerdict {
@@ -100,6 +103,7 @@ impl AuditVerdict {
         match self {
             AuditVerdict::Clean => "clean",
             AuditVerdict::AnomaliesDetected => "anomalies_detected",
+            AuditVerdict::InvalidStream => "invalid_stream",
         }
     }
 }
@@ -149,6 +153,9 @@ impl AuditPolicy {
 /// Returns `Ok(())` if all configured assertions pass, else a list of violations.
 pub fn evaluate_policy(report: &AuditReport, policy: &AuditPolicy) -> Result<(), Vec<String>> {
     let mut violations = Vec::new();
+    if report.verdict == AuditVerdict::InvalidStream {
+        violations.push("invalid_stream: no valid 0x47 MPEG-TS packets or bad sync bytes".to_string());
+    }
     if let Some(max) = policy.max_jumps {
         if report.jump_count > max {
             violations.push(format!("jump_count {} > max_jumps {}", report.jump_count, max));
@@ -389,11 +396,28 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
 
     let thr = JUMP_THRESHOLD as i64;
 
+    let mut valid_sync_packets = 0usize;
+    let mut bad_sync_packets = 0usize;
+
     for idx in 0..n_packets {
         let pkt = &data[idx * TS_PACKET_SIZE..(idx + 1) * TS_PACKET_SIZE];
         if pkt[0] != TS_SYNC {
+            bad_sync_packets += 1;
+            if bad_sync_packets <= 8 {
+                findings.push(AuditFinding {
+                    kind: FindingKind::InvalidSync,
+                    packet_index: idx,
+                    pid: 0,
+                    delta_ticks: None,
+                    missing_sec: None,
+                    expected_cc: None,
+                    actual_cc: None,
+                    estimated_dropped: None,
+                });
+            }
             continue;
         }
+        valid_sync_packets += 1;
         let pkt_pid = pid(pkt);
         let pusi = (pkt[1] >> 6) & 0x01 != 0;
         let afc = (pkt[3] >> 4) & 0x03;
@@ -598,7 +622,9 @@ pub fn audit_mpegts(data: &[u8]) -> AuditReport {
     };
     let max_pcr_drift_ms = max_pcr_drift_ticks.map(|t| (t as f64) / 90.0);
 
-    let verdict = if jump_count == 0 && pcr_jump_count == 0 && continuity_error_count == 0 {
+    let verdict = if valid_sync_packets == 0 || bad_sync_packets > 0 {
+        AuditVerdict::InvalidStream
+    } else if jump_count == 0 && pcr_jump_count == 0 && continuity_error_count == 0 {
         AuditVerdict::Clean
     } else {
         AuditVerdict::AnomaliesDetected

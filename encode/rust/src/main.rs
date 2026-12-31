@@ -11,12 +11,20 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::process::ExitCode;
 
 use stream_core::{
-    pack_carrier, pack_vault_v2, stego_embed_png, stego_extract_png, unpack_carrier,
-    unpack_vault_v2,
+    pack_carrier, pack_vault_v2_with_opts, stego_embed_png_with_opts, stego_extract_png,
+    unpack_carrier, unpack_vault_v2, DEFAULT_PBKDF2_ITERS,
 };
+
+fn os_random_salt12() -> Option<[u8; 12]> {
+    let mut f = fs::File::open("/dev/urandom").ok()?;
+    let mut buf = [0u8; 12];
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
 
 fn usage(prog: &str) {
     eprintln!("Usage:");
@@ -124,6 +132,7 @@ fn main() -> ExitCode {
         "vault-pack" => {
             let mut width: u32 = 320;
             let mut passphrase = String::new();
+            let mut kdf_iters = DEFAULT_PBKDF2_ITERS;
             let mut rest: Vec<String> = Vec::new();
             let mut i = 2;
             while i < args.len() {
@@ -148,6 +157,16 @@ fn main() -> ExitCode {
                             }
                         }
                     }
+                    "--kdf-iters" => {
+                        i += 1;
+                        match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                            Some(n) if n > 0 => kdf_iters = n,
+                            _ => {
+                                eprintln!("invalid --kdf-iters");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
                     _ => rest.push(args[i].clone()),
                 }
                 i += 1;
@@ -163,7 +182,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let png = match pack_vault_v2(&data, &passphrase, width) {
+            let salt = os_random_salt12();
+            let png = match pack_vault_v2_with_opts(
+                &data,
+                &passphrase,
+                width,
+                salt,
+                kdf_iters,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {e}");
@@ -236,6 +262,7 @@ fn main() -> ExitCode {
         "stego-hide" => {
             let mut message: Option<String> = None;
             let mut passphrase = String::new();
+            let mut kdf_iters = DEFAULT_PBKDF2_ITERS;
             let mut rest: Vec<String> = Vec::new();
             let mut i = 2;
             while i < args.len() {
@@ -247,6 +274,16 @@ fn main() -> ExitCode {
                     "--passphrase" => {
                         i += 1;
                         passphrase = args.get(i).cloned().unwrap_or_default();
+                    }
+                    "--kdf-iters" => {
+                        i += 1;
+                        match args.get(i).and_then(|v| v.parse::<u32>().ok()) {
+                            Some(n) if n > 0 => kdf_iters = n,
+                            _ => {
+                                eprintln!("invalid --kdf-iters");
+                                return ExitCode::from(2);
+                            }
+                        }
                     }
                     _ => rest.push(args[i].clone()),
                 }
@@ -267,7 +304,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let out = match stego_embed_png(&cover, &msg, &passphrase) {
+            let salt = os_random_salt12();
+            let out = match stego_embed_png_with_opts(
+                &cover,
+                &msg,
+                &passphrase,
+                salt,
+                kdf_iters,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {e}");

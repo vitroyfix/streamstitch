@@ -38,13 +38,13 @@ MP4 stores a duration for every frame. When the DTS in an MPEG-TS stream jumps f
 - `repair/python/tsfix.py` — remove large PTS/DTS/PCR jumps from an MPEG-TS file in place (same packet count).
 - `repair/python/fix_video.py` — run `tsfix`, then remux to MP4 with ffmpeg stream copy (`-c copy -bsf:a aac_adtstoasc -avoid_negative_ts make_zero -movflags +faststart`).
 
-### Pack / unpack (PNG carrier v1, PixelVault v2 & Invisible Frame Stego)
+### Pack / unpack (PNG carrier v1, PixelVault v3 & Invisible Frame Stego)
 
 A **PNG carrier** is an MP4 or PNG whose video frames hold MPEG-TS segments directly in 8-bit RGB pixels.
 
 - `encode/python/pack_png_ts.py pack` / `unpack` — v1 `TIKTIKPX` carrier: gzip each MPEG-TS segment into 8-bit RGB PNG frames and assemble/extract a lossless PNG-codec MP4.
-- `encode-rust vault-pack` / `vault-unpack` — **PixelVault v2 (`TIKTIKV2`)**: pure-Rust **GF(256) Reed-Solomon RS(255, 223)** with cross-block interleaving (corrects up to 16 corrupted bytes per block — survives contiguous pixel scribbles) + **SHA-256 / ChaCha20 + HMAC-SHA256** authenticated encryption.
-- `encode-rust stego-hide` / `stego-read` — **Invisible Frame Steganography (`STEG0001`)**: hides encrypted, HMAC-authenticated text messages or provenance metadata in the 1-bit RGB LSB plane (`max channel delta = 1`, invisible to the human eye), with `×255` pixel-diff visualization in the Web Studio.
+- `encode-rust vault-pack` / `vault-unpack` — **PixelVault v3 (`TIKTIKV3`)**: pure-Rust **GF(256) Reed-Solomon RS(255, 223)** with cross-block interleaving (corrects up to 16 corrupted bytes per block — survives contiguous pixel scribbles) and triple-replicated RS headers (survives obliterated top-left headers), plus **PBKDF2-HMAC-SHA256 + ChaCha20 + HMAC-SHA256** with random 96-bit salt and plaintext-downgrade protection. *(Note: PixelVault's pure-Rust cipher/KDF is a self-contained zero-dependency educational/demo implementation, not a formally audited cryptographic library.)*
+- `encode-rust stego-hide` / `stego-read` — **Invisible Frame Steganography (`STEG0002`)**: hides encrypted, HMAC-authenticated text messages or provenance metadata in the 1-bit RGB LSB plane (`max channel delta = 1`, invisible to the human eye), with `×255` pixel-diff visualization in Streamstitch Studio.
 
 ### TypeScript
 
@@ -56,14 +56,15 @@ Package `@streamstitch/stream-utils` (Node 22.6+, no runtime dependencies) expor
 - `decodePng` — 8-bit RGB PNG decode (IDAT concat, bounded inflate, filters 0–4)
 - `pngToSegment` / `extractSegmentFromPixels` — PNG carrier → MPEG-TS segment (with payload and inflated-size caps)
 
-### Web Studio (StreamDoctor)
+### Streamstitch Studio (Web Workbench)
 
 Zero-bundler, local-first browser studio (`web/`) powered directly by `stream_wasm.wasm`:
 
-- Interactive 90 kHz PTS/DTS/PCR step oscilloscope (Input / Healed / Overlay views + hover packet inspector)
-- Side-by-side **Before vs. After** MP4 playback remuxed entirely client-side in WebAssembly (no FFmpeg, no uploads)
-- Multi-segment `.ts` drag-and-drop stitcher, live StreamChaos fault buttons, StreamLens forensic table + JSON export
-- **PixelVault v2 "Corrupt & Recover"** interactive canvas (scribble damage onto a carrier PNG and heal it live with Reed-Solomon in WASM) and **Invisible Message in Frame** LSB steganography studio with `×255` diff toggle
+- Modern 90 kHz PTS/DTS/PCR delta oscilloscope with zoom/pan, clickable fault chips, floating precision crosshair tooltip, and live video playhead synchronization (Original / Repaired / Overlay modes)
+- **Stream Autopsy SHA-256 Proof:** hashes every video & audio elementary-stream frame payload before vs. after repair to cryptographically verify `N/N` frames are 100% bit-identical (zero re-encoding — only timestamp headers rewritten)
+- Side-by-side **Before vs. After** MP4 playback remuxed entirely client-side in WebAssembly (no FFmpeg, no uploads; supports `edts`/`elst` A/V lip-sync and `avc3` mid-stream SPS/PPS switching)
+- Multi-segment `.ts` drag-and-drop stitcher, live StreamChaos fault buttons, StreamLens forensic table + JSON report export
+- **PixelVault v3 FEC** interactive scribble/header-obliteration recovery canvas and **Frame Stego** (`STEG0002`) studio with live video frame capture and `×255` diff inspector
 
 Run locally after `make fixtures`:
 
@@ -76,9 +77,10 @@ make web
 
 Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero-dependency Rust (`proxy-rust`) built on the constant-memory streaming `TsFixer`:
 
-- Maintains a per-channel `TsFixer` across `.ts` segments so discontinuities inside a segment or across segment boundaries are healed transparently at wire speed
+- Maintains a per-channel `TsFixer` with a bounded 64-segment healed cache and `#EXT-X-MEDIA-SEQUENCE` out-of-order guard so retries, concurrent viewers, and stale/evicted requests never corrupt live channel fixer state
+- Enforces upstream connect/read timeouts (10 s) and a 64 MiB response cap; per-channel locking prevents cross-channel contention
 - Optional `--strip-discontinuity` removes `#EXT-X-DISCONTINUITY` tags from proxied `.m3u8` playlists
-- Exposes `/healthz` (JSON channel telemetry), `/metrics` (Prometheus exposition format), `POST /reset`, and per-segment `X-Streamstitch-*` response headers
+- Exposes `/healthz` (JSON channel telemetry), `/metrics` (Prometheus exposition format), `POST /reset` (requires `X-Streamstitch-Reset: 1`), and per-segment `X-Streamstitch-*` response headers
 
 ```sh
 ./target/debug/proxy-rust --origin http://127.0.0.1:9000 --listen 127.0.0.1:8090 --strip-discontinuity
@@ -86,9 +88,9 @@ Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero
 
 ### Rust
 
-- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, PNG carrier v1, PixelVault v2 (SHA-256, HMAC-SHA256, ChaCha20, Reed-Solomon FEC, RGB LSB stego), and zero-FFmpeg H.264/AAC → fast-start MP4 remuxer
+- `crates/stream-core` — pure Rust TS/PES/PCR parsing, `tsfix` / `TsFixer`, `chaos`, `audit`, PNG carrier v1, PixelVault v3 (SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256, ChaCha20, Reed-Solomon FEC, RGB LSB stego), Stream Autopsy SHA-256 proof, and zero-FFmpeg H.264/AAC → fast-start MP4 remuxer (`avc1`/`avc3`, `edts`/`elst`)
 - CLIs (built with `cargo build --workspace`): `inspect-rust` (`--audit` + `--strict`), `repair-rust` (`--mp4`, `--remux-only`), `encode-rust` (`pack`/`unpack`, `vault-pack`/`vault-unpack`, `stego-hide`/`stego-read`), `chaos-rust`, `proxy-rust`
-- `crates/stream-wasm` — thin `wasm-bindgen` + raw C-ABI wrapper verified on `wasm32-unknown-unknown` (`make wasm`, ~293 KB release `.wasm`)
+- `crates/stream-wasm` — thin `wasm-bindgen` + raw C-ABI wrapper verified on `wasm32-unknown-unknown` (`make wasm`)
 
 `repair-rust` matches Python `tsfix` byte for byte on the clean, 0.6 s, and 64 s fixtures. Rust decodes Python PNG carrier frames byte for byte, and Python unpacks Rust-packed PNG carriers.
 

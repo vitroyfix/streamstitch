@@ -95,3 +95,28 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Cause:** Under `from __future__ import annotations`, Python 3.14's `dataclasses` looks up `sys.modules.get(cls.__module__).__dict__` to evaluate stringified annotations (`KW_ONLY` check). Callers like `fix_video.py` and `test_tsfix.py` call `exec_module` without inserting the module into `sys.modules`.
 
 **Fix:** Implemented `TsFixStats` as a plain `__slots__` class with explicit `__init__`, `__eq__`, and `__repr__`, avoiding `dataclasses` entirely. Verified by running `make test` (all 35 Python tests pass).
+
+## Peer-review hardening (multi-language)
+
+### Single-PID audio splice ping-ponged shared offset in `tsfix`
+
+**Symptom:** When only audio jumped by +1 s (while video kept normal cadence), a single shared `offset` caused video and audio to repeatedly treat each other's offset changes as alternating ±1 s jumps (79–99 spurious jumps), corrupting video PCR-only packets along the way. Interleave lag (~200 ms between video and audio crossing the same splice) also triggered spurious jumps.
+
+**Fix:** Track a per-PID `applied[pid]` offset alongside the shared `offset`, plus the first video PID (`video_pid`). Each detecting PID tests jumps against its own `applied[pid]`. On a jump, try `shared` first: if the step under `shared` is normal, adopt `shared` as a follower (not counted as a new jump); otherwise compute `own = (own + step - typical) % 2^33` and update both `applied[pid]` and `shared`. PCR uses `applied[pid]`, falling back to `applied[video_pid]`, then `shared`. Ported byte-identically to Python, TypeScript, and Rust with new cross-language fixtures (`ts_audio_only_splice`, `ts_interleave_lag`, `ts_audio_then_synced`).
+
+### Pure-Rust MP4 remuxer: A/V lip-sync, mid-stream SPS/PPS, HEVC errors, straddling ADTS
+
+- **A/V lip-sync:** Independent per-track timestamp rebasing erased any initial A/V offset. Fixed by computing the common presentation origin and emitting an ISO BMFF `edts`/`elst` edit list when video and audio start times differ (or when B-frame initial CTS > 0), verified with `ffprobe` on a 0.5 s audio-delayed fixture.
+- **Mid-stream SPS/PPS changes:** Stripping subsequent SPS/PPS NALs broke spliced streams that change resolution (e.g., 320×240 → 640×360). Fixed by detecting any SPS/PPS change, switching the sample entry box to `avc3`, and retaining SPS/PPS NALs in-band; verified with `ffmpeg -v error -i out.mp4 -f null -`.
+- **Unsupported codecs:** PMT-declared non-H.264/AAC tracks (e.g., HEVC `0x24`) previously fell through and reported a misleading `MissingVideoConfig`. Now returns `RemuxError::UnsupportedCodec`.
+- **Deterministic PIDs & straddling ADTS:** Switched PID maps to `BTreeMap`, added a cross-PES ADTS carry buffer, and guarded the `mp4a` 16.16 fixed-point `samplerate` field against shift overflow above 65,535 Hz.
+
+### HLS edge proxy replay, out-of-order, and timeout hardening
+
+**Symptom:** Repeating `seg0, seg1, seg0, seg1` (second viewer or client retry) or requesting segments out of playlist order re-fed stale timestamps into the channel's stateful `TsFixer`, corrupting live offsets.
+
+**Fix:** Added per-channel locks, a bounded 64-segment healed cache (`X-Streamstitch-Cache: HIT|MISS|BYPASS-OOO`), `#EXT-X-MEDIA-SEQUENCE` tracking from `.m3u8` playlists, and a seen-paths ring so repeated, evicted, or out-of-order segments never mutate the live `TsFixer` (falling back to cached bytes or stateless single-segment repair). Added 10 s upstream timeouts, a 64 MiB cap, and `X-Streamstitch-Reset: 1` enforcement on `POST /reset` in both Rust and Python proxies.
+
+### PixelVault v3 (`TIKTIKV3`) / Stego (`STEG0002`) crypto, RS header redundancy & PBKDF2 midstate
+
+**Fixes:** Replaced deterministic prefix-hash salt with random 96-bit salt (OS `/dev/urandom` in CLI, `crypto.getRandomValues` in WASM) plus full-payload fallback (never hashing the passphrase), upgraded KDF to PBKDF2-HMAC-SHA256 (600,000 iterations native default / 100,000 WASM) using precomputed inner/outer SHA-256 midstates for zero-allocation iteration, rejected plaintext downgrade when a passphrase is provided, triple-replicated the 96-byte RS header (start/middle/end) with O(width) geometry-validated fallback, and fixed 32-bit `wasm32` `usize` overflow in `extract_lsb_bytes`.

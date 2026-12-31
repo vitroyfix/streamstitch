@@ -255,6 +255,8 @@ fn push_recent(recent_steps: &mut RecentSteps, pid: u16, step_signed: i64) {
 #[derive(Debug, Clone)]
 pub struct TsFixer {
     offset: u64,
+    applied: HashMap<u16, u64>,
+    video_pid: Option<u16>,
     recent_steps: RecentSteps,
     prev_out: HashMap<u16, u64>,
     pmt_pids: HashSet<u16>,
@@ -275,6 +277,8 @@ impl TsFixer {
     pub fn new() -> Self {
         Self {
             offset: 0,
+            applied: HashMap::new(),
+            video_pid: None,
             recent_steps: HashMap::new(),
             prev_out: HashMap::new(),
             pmt_pids: HashSet::new(),
@@ -288,6 +292,16 @@ impl TsFixer {
 
     pub fn stats(&self) -> TsFixStats {
         self.stats.clone()
+    }
+
+    /// Carry the current timeline offset(s) and PAT/PMT metadata across an
+    /// unfillable gap while resetting per-PID cadence history and carry bytes
+    /// so the resumed segment anchors cleanly without treating the gap as a splice.
+    pub fn reset_cadence_keeping_offset(&mut self) {
+        self.prev_out.clear();
+        self.recent_steps.clear();
+        self.prev_cc.clear();
+        self.carry_len = 0;
     }
 
     fn track_continuity(&mut self, packet: &[u8; TS_PACKET_SIZE], packet_pid: u16) {
@@ -347,38 +361,50 @@ impl TsFixer {
                         let (pts, dts, pts_off, dts_off, timeline) = parsed;
                         self.stats.pes_timestamps += 1;
 
-                        if detects_jumps(
-                            packet[payload_off + 3],
-                            packet_pid,
-                            &self.audio_private_pids,
-                        ) {
-                            let mut corrected = wrap33(timeline.wrapping_sub(self.offset));
+                        let stream_id = packet[payload_off + 3];
+                        let mut own = self
+                            .video_pid
+                            .and_then(|v| self.applied.get(&v))
+                            .copied()
+                            .unwrap_or(self.offset);
+                        if detects_jumps(stream_id, packet_pid, &self.audio_private_pids) {
+                            if VIDEO_STREAM_IDS.contains(&stream_id) {
+                                self.video_pid.get_or_insert(packet_pid);
+                            }
+                            own = self.applied.get(&packet_pid).copied().unwrap_or(self.offset);
                             if let Some(&prev) = self.prev_out.get(&packet_pid) {
+                                let corrected = wrap33(timeline.wrapping_sub(own));
                                 let step = wrap33(corrected.wrapping_sub(prev));
                                 let step_signed = signed_delta(prev, corrected);
                                 if is_jump(step_signed, packet_pid, &self.recent_steps) {
-                                    let typ = typical_for(packet_pid, &self.recent_steps);
-                                    // Match Python: (offset + step - typ) % 2^33
-                                    self.offset = {
-                                        let v = (self.offset as i128) + (step as i128)
-                                            - (typ as i128);
+                                    let shared_step = signed_delta(
+                                        prev,
+                                        wrap33(timeline.wrapping_sub(self.offset)),
+                                    );
+                                    if !is_jump(shared_step, packet_pid, &self.recent_steps) {
+                                        own = self.offset;
+                                    } else {
+                                        let typ = typical_for(packet_pid, &self.recent_steps);
                                         let m = PTS_DTS_MOD as i128;
-                                        (((v % m) + m) % m) as u64
-                                    };
-                                    corrected = wrap33(timeline.wrapping_sub(self.offset));
-                                    self.stats.jumps += 1;
+                                        own = ((own as i128) + (step as i128) - (typ as i128))
+                                            .rem_euclid(m) as u64;
+                                        self.offset = own;
+                                        self.stats.jumps += 1;
+                                    }
                                 } else if step_signed > 0 {
                                     push_recent(&mut self.recent_steps, packet_pid, step_signed);
                                 }
                             }
-                            self.prev_out.insert(packet_pid, corrected);
+                            self.applied.insert(packet_pid, own);
+                            self.prev_out
+                                .insert(packet_pid, wrap33(timeline.wrapping_sub(own)));
                         }
 
                         if let (Some(pts_v), Some(off)) = (pts, pts_off) {
                             let prefix = (packet[off] >> 4) & 0x0f;
                             pes::encode_timestamp(
                                 prefix,
-                                wrap33(pts_v.wrapping_sub(self.offset)),
+                                wrap33(pts_v.wrapping_sub(own)),
                                 &mut packet[off..off + 5],
                             );
                         }
@@ -386,7 +412,7 @@ impl TsFixer {
                             let prefix = (packet[off] >> 4) & 0x0f;
                             pes::encode_timestamp(
                                 prefix,
-                                wrap33(dts_v.wrapping_sub(self.offset)),
+                                wrap33(dts_v.wrapping_sub(own)),
                                 &mut packet[off..off + 5],
                             );
                         }
@@ -398,10 +424,16 @@ impl TsFixer {
         if let Some(pcr_off) = pcr_offset_abs(packet, 0) {
             if pcr_off + 6 <= TS_PACKET_SIZE {
                 let pcr_base = read_pcr_base_at(packet, pcr_off);
+                let pcr_apply = self
+                    .applied
+                    .get(&packet_pid)
+                    .or_else(|| self.video_pid.and_then(|v| self.applied.get(&v)))
+                    .copied()
+                    .unwrap_or(self.offset);
                 write_pcr_base_at(
                     packet,
                     pcr_off,
-                    wrap33(pcr_base.wrapping_sub(self.offset)),
+                    wrap33(pcr_base.wrapping_sub(pcr_apply)),
                 );
                 self.stats.pcrs_adjusted += 1;
             }

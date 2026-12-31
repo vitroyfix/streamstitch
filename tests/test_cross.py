@@ -320,6 +320,42 @@ class TestSparseTrack(unittest.TestCase):
                 self.assertEqual(subs_out[0], subs_in[0])
                 self.assertEqual((subs_in[1] - subs_out[1]) % PTS_MOD, JUMP_0P6S)
 
+    def test_single_pid_splice_and_interleave_lag_no_ping_pong_all_languages(self) -> None:
+        tsfix = sys.modules["tsfix"]
+        for stem, expected_jumps in (
+            ("ts_audio_only_splice", 1),
+            ("ts_interleave_lag", 1),
+            ("ts_audio_then_synced", 3),
+        ):
+            src_bytes = (self.fx / f"{stem}.in.ts").read_bytes()
+            fixer = tsfix.TsFixer()
+            fixer.push(src_bytes)
+            fixer.flush()
+            self.assertEqual(
+                fixer.stats.jumps,
+                expected_jumps,
+                f"{stem}: expected {expected_jumps} jumps, got {fixer.stats.jumps}",
+            )
+
+            outs = self._outputs(stem)
+            for lang, out in outs.items():
+                with self.subTest(stem=stem, lang=lang):
+                    self.assertEqual(
+                        out, outs["python"], f"{lang} diverged from Python on {stem}"
+                    )
+                    got = _pes_timelines(out)
+                    v_steps = {(b - a) % PTS_MOD for a, b in zip(got[0x100], got[0x100][1:])}
+                    a_steps = {(b - a) % PTS_MOD for a, b in zip(got[0x101], got[0x101][1:])}
+                    self.assertEqual(v_steps, {3600}, f"{stem}/{lang}: video timeline broken")
+                    self.assertEqual(a_steps, {1920}, f"{stem}/{lang}: audio timeline broken")
+                    if 0x200 in got:
+                        # Subtitles must stay locked to video PTS, never pulled by audio-only splice!
+                        self.assertEqual(
+                            got[0x200],
+                            [90_000 + 2 * 3600, 90_000 + 20 * 3600, 90_000 + 34 * 3600],
+                            f"{stem}/{lang}: subtitle PID drifted off video timeline",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

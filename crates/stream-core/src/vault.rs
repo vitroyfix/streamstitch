@@ -10,11 +10,20 @@ use crate::png::{
     MAX_DECODED_IMAGE_BYTES,
 };
 
-pub const VAULT_MAGIC: &[u8; 8] = b"TIKTIKV2";
-pub const STEGO_MAGIC: &[u8; 8] = b"STEG0001";
+pub const VAULT_MAGIC: &[u8; 8] = b"TIKTIKV3";
+pub const STEGO_MAGIC: &[u8; 8] = b"STEG0002";
+/// Default PBKDF2-HMAC-SHA256 iteration count (OWASP-recommended 600,000 for native;
+/// stored in the envelope header so callers can tune for WASM responsiveness).
+pub const DEFAULT_PBKDF2_ITERS: u32 = 600_000;
+pub const WASM_PBKDF2_ITERS: u32 = 100_000;
+const MIN_PBKDF2_ITERS: u32 = 10_000;
+const MAX_PBKDF2_ITERS: u32 = 2_000_000;
 const RS_NSYM: usize = 32; // corrects up to 16 corrupted bytes per 255-byte block
 const RS_DATA_BLOCK: usize = 255 - RS_NSYM; // 223 data bytes
 const RS_CODE_BLOCK: usize = 255;
+const VAULT_HDR_PLAIN_LEN: usize = 64;
+const VAULT_HDR_RS_LEN: usize = VAULT_HDR_PLAIN_LEN + RS_NSYM; // 96 bytes
+const STEGO_HDR_LEN: usize = 61; // magic(8)+flags(1)+salt(12)+iters(4)+len(4)+tag(32)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
@@ -72,11 +81,74 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+#[inline]
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+    0x5be0cd19,
+];
+
+#[inline]
+fn sha256_finalize_32(mut state: [u32; 8], msg32: &[u8; 32]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..32].copy_from_slice(msg32);
+    block[32] = 0x80;
+    // Total length = 64 (pad block) + 32 (msg32) = 96 bytes = 768 bits.
+    block[56..64].copy_from_slice(&(768u64).to_be_bytes());
+    sha256_compress(&mut state, &block);
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut h = SHA256_IV;
     let bit_len = (data.len() as u64) * 8;
     let mut msg = Vec::with_capacity(data.len() + 72);
     msg.extend_from_slice(data);
@@ -86,49 +158,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 64];
     for chunk in msg.chunks_exact(64) {
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        let block: &[u8; 64] = chunk.try_into().unwrap();
+        sha256_compress(&mut h, block);
     }
 
     let mut out = [0u8; 32];
@@ -249,28 +281,61 @@ pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [
     }
 }
 
-fn derive_keys(passphrase: &str, salt: &[u8; 12]) -> ([u8; 32], [u8; 32]) {
-    let mut enc_in = Vec::with_capacity(32 + passphrase.len());
-    enc_in.extend_from_slice(b"streamstitch:enc:v2:");
-    enc_in.extend_from_slice(salt);
-    enc_in.extend_from_slice(passphrase.as_bytes());
-    let enc_key = sha256(&enc_in);
+/// PBKDF2-HMAC-SHA256 (RFC 2898) producing 64 bytes (32B enc_key || 32B mac_key).
+/// Uses precomputed HMAC inner/outer SHA-256 midstates for zero-allocation iteration.
+pub fn pbkdf2_hmac_sha256_64(passphrase: &[u8], salt: &[u8], iterations: u32) -> ([u8; 32], [u8; 32]) {
+    let iters = iterations.max(1);
+    let mut k_block = [0u8; 64];
+    if passphrase.len() > 64 {
+        let kh = sha256(passphrase);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        k_block[..passphrase.len()].copy_from_slice(passphrase);
+    }
+    let mut i_pad = [0x36u8; 64];
+    let mut o_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_pad[i] ^= k_block[i];
+        o_pad[i] ^= k_block[i];
+    }
+    let mut ipad_state = SHA256_IV;
+    sha256_compress(&mut ipad_state, &i_pad);
+    let mut opad_state = SHA256_IV;
+    sha256_compress(&mut opad_state, &o_pad);
 
-    let mut mac_in = Vec::with_capacity(32 + passphrase.len());
-    mac_in.extend_from_slice(b"streamstitch:mac:v2:");
-    mac_in.extend_from_slice(salt);
-    mac_in.extend_from_slice(passphrase.as_bytes());
-    let mac_key = sha256(&mac_in);
-
-    (enc_key, mac_key)
+    let derive_block = |block_index: u32| -> [u8; 32] {
+        let mut s = Vec::with_capacity(salt.len() + 4);
+        s.extend_from_slice(salt);
+        s.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac_sha256(passphrase, &s);
+        let mut acc = u;
+        for _ in 1..iters {
+            let inner = sha256_finalize_32(ipad_state, &u);
+            u = sha256_finalize_32(opad_state, &inner);
+            for (a, &b) in acc.iter_mut().zip(u.iter()) {
+                *a ^= b;
+            }
+        }
+        acc
+    };
+    (derive_block(1), derive_block(2))
 }
 
-fn deterministic_salt(domain: &[u8], payload: &[u8], passphrase: &str) -> [u8; 12] {
-    let mut buf = Vec::with_capacity(domain.len() + passphrase.len() + payload.len().min(4096) + 8);
+fn derive_keys(passphrase: &str, salt: &[u8; 12], iterations: u32) -> ([u8; 32], [u8; 32]) {
+    let mut salted = Vec::with_capacity(28);
+    salted.extend_from_slice(b"streamstitch:v3:");
+    salted.extend_from_slice(salt);
+    pbkdf2_hmac_sha256_64(passphrase.as_bytes(), &salted, iterations)
+}
+
+/// Fallback full-payload salt when a caller does not supply OS randomness.
+/// Never includes the passphrase (no offline guess oracle) and hashes the
+/// entire payload (never truncated to a prefix, preventing two-time pads).
+fn full_payload_salt(domain: &[u8], payload: &[u8]) -> [u8; 12] {
+    let mut buf = Vec::with_capacity(domain.len() + 8 + payload.len());
     buf.extend_from_slice(domain);
     buf.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-    buf.extend_from_slice(passphrase.as_bytes());
-    buf.extend_from_slice(&payload[..payload.len().min(4096)]);
+    buf.extend_from_slice(payload);
     let h = sha256(&buf);
     let mut salt = [0u8; 12];
     salt.copy_from_slice(&h[..12]);
@@ -591,27 +656,47 @@ pub struct VaultReport {
 }
 
 /// Pack MPEG-TS (or any bytes) into a Reed-Solomon protected, authenticated
-/// (and optionally ChaCha20-encrypted) `TIKTIKV2` PNG carrier frame.
+/// (and optionally ChaCha20 + HMAC-SHA256 + PBKDF2 encrypted) `TIKTIKV3` PNG.
 ///
-/// Header (64 bytes, itself RS-encoded as a 96-byte protected header block!):
-///   0..8:   magic `TIKTIKV2`
+/// Header (64 bytes, RS-encoded to 96 bytes and **triple-replicated** at the
+/// start, middle, and end of the pixel buffer so obliterating any corner still
+/// recovers the header cleanly):
+///   0..8:   magic `TIKTIKV3`
 ///   8:      flags (bit 0 = encrypted)
-///   9..21:  12-byte salt/nonce
-///   21..25: u32 BE uncoded body length (gzipped + optionally encrypted)
-///   25..57: 32-byte HMAC-SHA256 (when encrypted) or SHA-256 (when plaintext)
-///   57..64: reserved zeros
+///   9..21:  12-byte random salt/nonce
+///   21..25: u32 BE uncoded body length
+///   25..57: 32-byte HMAC-SHA256 (encrypted) or SHA-256 (plaintext)
+///   57..61: u32 BE PBKDF2 iteration count (0 when unencrypted)
+///   61..64: reserved zeros
 pub fn pack_vault_v2(data: &[u8], passphrase: &str, width: u32) -> Result<Vec<u8>, VaultError> {
+    pack_vault_v2_with_opts(data, passphrase, width, None, DEFAULT_PBKDF2_ITERS)
+}
+
+/// Pack `TIKTIKV3` with explicit caller-supplied 12-byte random salt and PBKDF2 iterations.
+pub fn pack_vault_v2_with_opts(
+    data: &[u8],
+    passphrase: &str,
+    width: u32,
+    salt_opt: Option<[u8; 12]>,
+    pbkdf2_iters: u32,
+) -> Result<Vec<u8>, VaultError> {
     let mut body = gzip_compress(data);
     let encrypted = !passphrase.is_empty();
-    let salt = deterministic_salt(b"vault-v2", &body, passphrase);
+    let salt = salt_opt.unwrap_or_else(|| full_payload_salt(b"vault-v3", &body));
+    let iters = if encrypted {
+        pbkdf2_iters.clamp(MIN_PBKDF2_ITERS, MAX_PBKDF2_ITERS)
+    } else {
+        0
+    };
 
     let tag = if encrypted {
-        let (enc_key, mac_key) = derive_keys(passphrase, &salt);
+        let (enc_key, mac_key) = derive_keys(passphrase, &salt, iters);
         chacha20_xor(&enc_key, &salt, 1, &mut body);
-        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + body.len());
+        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + 4 + body.len());
         mac_in.extend_from_slice(VAULT_MAGIC);
         mac_in.push(1);
         mac_in.extend_from_slice(&salt);
+        mac_in.extend_from_slice(&iters.to_be_bytes());
         mac_in.extend_from_slice(&(body.len() as u32).to_be_bytes());
         mac_in.extend_from_slice(&body);
         hmac_sha256(&mac_key, &mac_in)
@@ -619,23 +704,35 @@ pub fn pack_vault_v2(data: &[u8], passphrase: &str, width: u32) -> Result<Vec<u8
         sha256(&body)
     };
 
-    let mut hdr = [0u8; 64];
+    let mut hdr = [0u8; VAULT_HDR_PLAIN_LEN];
     hdr[0..8].copy_from_slice(VAULT_MAGIC);
     hdr[8] = if encrypted { 1 } else { 0 };
     hdr[9..21].copy_from_slice(&salt);
     hdr[21..25].copy_from_slice(&(body.len() as u32).to_be_bytes());
     hdr[25..57].copy_from_slice(&tag);
+    hdr[57..61].copy_from_slice(&iters.to_be_bytes());
 
-    let rs_hdr = rs_encode_block(&hdr); // 96 bytes (survives up to 16 corrupted bytes in header!)
+    let rs_hdr = rs_encode_block(&hdr); // 96 bytes
     let rs_body = rs_interleaved_encode(&body);
 
-    let total = rs_hdr.len() + rs_body.len();
+    // Layout: [HDR_0 (96)] [BODY_FIRST_HALF] [HDR_1 (96)] [BODY_SECOND_HALF] [HDR_2 (96)]
+    let split = rs_body.len() / 2;
+    let total = VAULT_HDR_RS_LEN * 3 + rs_body.len();
     let w = width.max(64);
     let row_bytes = (w as usize) * 3;
     let h = total.div_ceil(row_bytes).max(1) as u32;
     let mut pixels = vec![0u8; (w as usize) * (h as usize) * 3];
-    pixels[..rs_hdr.len()].copy_from_slice(&rs_hdr);
-    pixels[rs_hdr.len()..total].copy_from_slice(&rs_body);
+
+    let mut pos = 0usize;
+    pixels[pos..pos + VAULT_HDR_RS_LEN].copy_from_slice(&rs_hdr);
+    pos += VAULT_HDR_RS_LEN;
+    pixels[pos..pos + split].copy_from_slice(&rs_body[..split]);
+    pos += split;
+    pixels[pos..pos + VAULT_HDR_RS_LEN].copy_from_slice(&rs_hdr);
+    pos += VAULT_HDR_RS_LEN;
+    pixels[pos..pos + (rs_body.len() - split)].copy_from_slice(&rs_body[split..]);
+    pos += rs_body.len() - split;
+    pixels[pos..pos + VAULT_HDR_RS_LEN].copy_from_slice(&rs_hdr);
 
     Ok(encode_png_rgb(&RgbImage {
         width: w,
@@ -644,20 +741,78 @@ pub fn pack_vault_v2(data: &[u8], passphrase: &str, width: u32) -> Result<Vec<u8
     })?)
 }
 
-/// Unpack, Reed-Solomon heal, authenticate, and decrypt a `TIKTIKV2` PNG carrier.
+fn try_decode_vault_header(slice: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if slice.len() < VAULT_HDR_RS_LEN {
+        return None;
+    }
+    let (hdr, corr) = rs_decode_block(&slice[..VAULT_HDR_RS_LEN]).ok()?;
+    if &hdr[0..8] != VAULT_MAGIC {
+        return None;
+    }
+    Some((hdr, corr))
+}
+
+fn rs_encoded_len_for_body(body_len: usize) -> usize {
+    let n_blocks = body_len.div_ceil(RS_DATA_BLOCK);
+    body_len + n_blocks * RS_NSYM
+}
+
+/// Unpack, Reed-Solomon heal, authenticate, and decrypt a `TIKTIKV3` PNG carrier.
+/// Refuses plaintext downgrade when a non-empty `passphrase` is provided.
 pub fn unpack_vault_v2(png: &[u8], passphrase: &str) -> Result<VaultReport, VaultError> {
     let limits = DecodeLimits::default();
     let img = decode_png_rgb_with_limit(png, limits.max_image_bytes)?;
-    let rs_hdr_len = 64 + RS_NSYM; // 96 bytes
-    if img.pixels.len() < rs_hdr_len {
+    if img.pixels.len() < VAULT_HDR_RS_LEN * 3 {
         return Err(VaultError::Truncated);
     }
 
-    let (hdr, hdr_corr) = rs_decode_block(&img.pixels[..rs_hdr_len])?;
-    if &hdr[0..8] != VAULT_MAGIC {
-        return Err(VaultError::BadMagic);
+    // Try HDR_0 at offset 0; if obliterated, check exact geometry windows for HDR_2 and HDR_1.
+    let row_bytes = (img.width as usize).saturating_mul(3);
+    let mut decoded_hdr = try_decode_vault_header(&img.pixels[..VAULT_HDR_RS_LEN]);
+    if decoded_hdr.is_none() {
+        let p_len = img.pixels.len();
+        let max_pad = row_bytes.min(p_len.saturating_sub(VAULT_HDR_RS_LEN * 3) + 1);
+        // Check HDR_2 at total - VAULT_HDR_RS_LEN for pad in 0..max_pad.
+        for pad in 0..max_pad {
+            let total = p_len - pad;
+            let off = total - VAULT_HDR_RS_LEN;
+            if let Some((hdr, corr)) = try_decode_vault_header(&img.pixels[off..off + VAULT_HDR_RS_LEN]) {
+                let body_len = u32::from_be_bytes(hdr[21..25].try_into().unwrap()) as usize;
+                let expected_total = VAULT_HDR_RS_LEN * 3 + rs_encoded_len_for_body(body_len);
+                if expected_total == total {
+                    decoded_hdr = Some((hdr, corr));
+                    break;
+                }
+            }
+        }
+        // If both HDR_0 and HDR_2 were damaged, check HDR_1 in the center window.
+        if decoded_hdr.is_none() {
+            for pad in 0..max_pad {
+                let total = p_len - pad;
+                let rs_body_len = total - VAULT_HDR_RS_LEN * 3;
+                let off = VAULT_HDR_RS_LEN + rs_body_len / 2;
+                if let Some((hdr, corr)) = try_decode_vault_header(&img.pixels[off..off + VAULT_HDR_RS_LEN]) {
+                    let body_len = u32::from_be_bytes(hdr[21..25].try_into().unwrap()) as usize;
+                    let expected_total = VAULT_HDR_RS_LEN * 3 + rs_encoded_len_for_body(body_len);
+                    if expected_total == total {
+                        decoded_hdr = Some((hdr, corr));
+                        break;
+                    }
+                }
+            }
+        }
     }
+    let (hdr, hdr_corr) = decoded_hdr.ok_or(VaultError::UncorrectableCorruption)?;
+
     let encrypted = (hdr[8] & 1) != 0;
+    // Prevent authentication downgrade: if caller expects encryption/passphrase, reject plaintext!
+    if !passphrase.is_empty() && !encrypted {
+        return Err(VaultError::AuthFailed);
+    }
+    if encrypted && passphrase.is_empty() {
+        return Err(VaultError::AuthFailed);
+    }
+
     let mut salt = [0u8; 12];
     salt.copy_from_slice(&hdr[9..21]);
     let body_len = u32::from_be_bytes(hdr[21..25].try_into().unwrap()) as usize;
@@ -665,18 +820,35 @@ pub fn unpack_vault_v2(png: &[u8], passphrase: &str) -> Result<VaultReport, Vaul
         return Err(VaultError::Truncated);
     }
     let expected_tag = &hdr[25..57];
+    let iters = u32::from_be_bytes(hdr[57..61].try_into().unwrap());
+    if encrypted && !(MIN_PBKDF2_ITERS..=MAX_PBKDF2_ITERS).contains(&iters) {
+        return Err(VaultError::AuthFailed);
+    }
 
-    let (mut body, body_corr) = rs_interleaved_decode(&img.pixels[rs_hdr_len..], body_len)?;
+    let rs_body_len = rs_encoded_len_for_body(body_len);
+    let total_needed = VAULT_HDR_RS_LEN
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(rs_body_len))
+        .ok_or(VaultError::Truncated)?;
+    if img.pixels.len() < total_needed {
+        return Err(VaultError::Truncated);
+    }
+    let split = rs_body_len / 2;
+    let second_len = rs_body_len - split;
+    let mut rs_body = Vec::with_capacity(rs_body_len);
+    rs_body.extend_from_slice(&img.pixels[VAULT_HDR_RS_LEN..VAULT_HDR_RS_LEN + split]);
+    let second_start = VAULT_HDR_RS_LEN * 2 + split;
+    rs_body.extend_from_slice(&img.pixels[second_start..second_start + second_len]);
+
+    let (mut body, body_corr) = rs_interleaved_decode(&rs_body, body_len)?;
 
     if encrypted {
-        if passphrase.is_empty() {
-            return Err(VaultError::AuthFailed);
-        }
-        let (enc_key, mac_key) = derive_keys(passphrase, &salt);
-        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + body.len());
+        let (enc_key, mac_key) = derive_keys(passphrase, &salt, iters);
+        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + 4 + body.len());
         mac_in.extend_from_slice(VAULT_MAGIC);
         mac_in.push(1);
         mac_in.extend_from_slice(&salt);
+        mac_in.extend_from_slice(&iters.to_be_bytes());
         mac_in.extend_from_slice(&(body.len() as u32).to_be_bytes());
         mac_in.extend_from_slice(&body);
         let actual_tag = hmac_sha256(&mac_key, &mac_in);
@@ -735,7 +907,8 @@ fn embed_lsb_bits(pixels: &mut [u8], payload: &[u8]) -> Result<(), VaultError> {
 }
 
 fn extract_lsb_bytes(pixels: &[u8], start_byte: usize, count: usize) -> Option<Vec<u8>> {
-    let end_bit = (start_byte + count).checked_mul(8)?;
+    let end_byte = start_byte.checked_add(count)?;
+    let end_bit = end_byte.checked_mul(8)?;
     if end_bit > pixels.len() {
         return None;
     }
@@ -759,18 +932,35 @@ pub fn stego_embed_png(
     message: &str,
     passphrase: &str,
 ) -> Result<Vec<u8>, VaultError> {
+    stego_embed_png_with_opts(cover_png, message, passphrase, None, DEFAULT_PBKDF2_ITERS)
+}
+
+/// Hide a secret text message with explicit caller-supplied salt and PBKDF2 iterations.
+pub fn stego_embed_png_with_opts(
+    cover_png: &[u8],
+    message: &str,
+    passphrase: &str,
+    salt_opt: Option<[u8; 12]>,
+    pbkdf2_iters: u32,
+) -> Result<Vec<u8>, VaultError> {
     let mut img = decode_png_rgb_with_limit(cover_png, MAX_DECODED_IMAGE_BYTES)?;
     let mut msg_bytes = message.as_bytes().to_vec();
     let encrypted = !passphrase.is_empty();
-    let salt = deterministic_salt(b"stego-v1", &msg_bytes, passphrase);
+    let salt = salt_opt.unwrap_or_else(|| full_payload_salt(b"stego-v2", &msg_bytes));
+    let iters = if encrypted {
+        pbkdf2_iters.clamp(MIN_PBKDF2_ITERS, MAX_PBKDF2_ITERS)
+    } else {
+        0
+    };
 
     let tag = if encrypted {
-        let (enc_key, mac_key) = derive_keys(passphrase, &salt);
+        let (enc_key, mac_key) = derive_keys(passphrase, &salt, iters);
         chacha20_xor(&enc_key, &salt, 1, &mut msg_bytes);
-        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + msg_bytes.len());
+        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + 4 + msg_bytes.len());
         mac_in.extend_from_slice(STEGO_MAGIC);
         mac_in.push(1);
         mac_in.extend_from_slice(&salt);
+        mac_in.extend_from_slice(&iters.to_be_bytes());
         mac_in.extend_from_slice(&(msg_bytes.len() as u32).to_be_bytes());
         mac_in.extend_from_slice(&msg_bytes);
         hmac_sha256(&mac_key, &mac_in)
@@ -778,11 +968,12 @@ pub fn stego_embed_png(
         sha256(&msg_bytes)
     };
 
-    // Envelope: magic(8) + flags(1) + salt(12) + len(4) + tag(32) + body
-    let mut env = Vec::with_capacity(57 + msg_bytes.len());
+    // Envelope: magic(8) + flags(1) + salt(12) + iters(4) + len(4) + tag(32) + body
+    let mut env = Vec::with_capacity(STEGO_HDR_LEN + msg_bytes.len());
     env.extend_from_slice(STEGO_MAGIC);
     env.push(if encrypted { 1 } else { 0 });
     env.extend_from_slice(&salt);
+    env.extend_from_slice(&iters.to_be_bytes());
     env.extend_from_slice(&(msg_bytes.len() as u32).to_be_bytes());
     env.extend_from_slice(&tag);
     env.extend_from_slice(&msg_bytes);
@@ -791,29 +982,45 @@ pub fn stego_embed_png(
     Ok(encode_png_rgb(&img)?)
 }
 
-/// Extract and verify an invisible `STEG0001` LSB message from an 8-bit RGB PNG.
+/// Extract and verify an invisible `STEG0002` LSB message from an 8-bit RGB PNG.
+/// Refuses plaintext downgrade when `passphrase` is provided; `authenticated` is
+/// `true` only when cryptographically verified via HMAC-SHA256.
 pub fn stego_extract_png(stego_png: &[u8], passphrase: &str) -> Result<StegoReport, VaultError> {
     let img = decode_png_rgb_with_limit(stego_png, MAX_DECODED_IMAGE_BYTES)?;
-    let hdr = extract_lsb_bytes(&img.pixels, 0, 57).ok_or(VaultError::Truncated)?;
+    let capacity_bytes = img.pixels.len() / 8;
+    let hdr = extract_lsb_bytes(&img.pixels, 0, STEGO_HDR_LEN).ok_or(VaultError::Truncated)?;
     if &hdr[0..8] != STEGO_MAGIC {
         return Err(VaultError::BadMagic);
     }
     let encrypted = (hdr[8] & 1) != 0;
+    if !passphrase.is_empty() && !encrypted {
+        return Err(VaultError::AuthFailed);
+    }
+    if encrypted && passphrase.is_empty() {
+        return Err(VaultError::AuthFailed);
+    }
+
     let mut salt = [0u8; 12];
     salt.copy_from_slice(&hdr[9..21]);
-    let msg_len = u32::from_be_bytes(hdr[21..25].try_into().unwrap()) as usize;
-    let expected_tag = &hdr[25..57];
+    let iters = u32::from_be_bytes(hdr[21..25].try_into().unwrap());
+    if encrypted && !(MIN_PBKDF2_ITERS..=MAX_PBKDF2_ITERS).contains(&iters) {
+        return Err(VaultError::AuthFailed);
+    }
+    let msg_len = u32::from_be_bytes(hdr[25..29].try_into().unwrap()) as usize;
+    if msg_len > capacity_bytes.saturating_sub(STEGO_HDR_LEN) {
+        return Err(VaultError::Truncated);
+    }
+    let expected_tag = &hdr[29..61];
 
-    let mut body = extract_lsb_bytes(&img.pixels, 57, msg_len).ok_or(VaultError::Truncated)?;
+    let mut body = extract_lsb_bytes(&img.pixels, STEGO_HDR_LEN, msg_len)
+        .ok_or(VaultError::Truncated)?;
     if encrypted {
-        if passphrase.is_empty() {
-            return Err(VaultError::AuthFailed);
-        }
-        let (enc_key, mac_key) = derive_keys(passphrase, &salt);
-        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + body.len());
+        let (enc_key, mac_key) = derive_keys(passphrase, &salt, iters);
+        let mut mac_in = Vec::with_capacity(8 + 1 + 12 + 4 + 4 + body.len());
         mac_in.extend_from_slice(STEGO_MAGIC);
         mac_in.push(1);
         mac_in.extend_from_slice(&salt);
+        mac_in.extend_from_slice(&iters.to_be_bytes());
         mac_in.extend_from_slice(&(body.len() as u32).to_be_bytes());
         mac_in.extend_from_slice(&body);
         let actual_tag = hmac_sha256(&mac_key, &mac_in);
@@ -831,10 +1038,10 @@ pub fn stego_extract_png(stego_png: &[u8], passphrase: &str) -> Result<StegoRepo
     let message = String::from_utf8(body).map_err(|_| VaultError::InvalidUtf8)?;
     Ok(StegoReport {
         bytes_hidden: message.len(),
-        capacity_bytes: img.pixels.len() / 8,
+        capacity_bytes,
         message,
         encrypted,
-        authenticated: true,
+        authenticated: encrypted,
     })
 }
 
@@ -875,6 +1082,12 @@ mod tests {
             hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+        // PBKDF2-HMAC-SHA256 standard vector: ("password", "salt", c=2) -> first 32B
+        let (dk1, _) = pbkdf2_hmac_sha256_64(b"password", b"salt", 2);
+        assert_eq!(
+            hex_encode(&dk1),
+            "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+        );
     }
 
     #[test]
@@ -904,38 +1117,49 @@ mod tests {
     }
 
     #[test]
-    fn vault_v2_survives_pixel_scribble_corruption_and_verifies_passphrase() {
+    fn vault_v2_survives_pixel_scribble_and_obliterated_top_left_header() {
         let ts: Vec<u8> = (0..188 * 16).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
-        let png = pack_vault_v2(&ts, "secret-broadcast-key", 120).unwrap();
+        // Use 10_000 iterations in unit test for fast execution while exercising real PBKDF2.
+        let png = pack_vault_v2_with_opts(
+            &ts,
+            "secret-broadcast-key",
+            120,
+            Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]),
+            10_000,
+        )
+        .unwrap();
 
-        // Decode pixels, scribble a contiguous 120-byte stripe across the middle of the body!
         let mut img = decode_png_rgb_with_limit(&png, MAX_DECODED_IMAGE_BYTES).unwrap();
-        let mid = img.pixels.len() / 2;
+        // Completely obliterate the entire first 96-byte header copy (top-left)!
+        for b in &mut img.pixels[0..96] {
+            *b ^= 0xff;
+        }
+        // Also scribble a contiguous 120-byte stripe across the body!
+        let mid = img.pixels.len() / 3;
         for b in &mut img.pixels[mid..mid + 120] {
             *b ^= 0xff;
         }
-        // Also corrupt 8 bytes right inside the 96-byte RS header!
-        for k in 0..8 {
-            img.pixels[k * 9] ^= 0x3c;
-        }
         let damaged_png = encode_png_rgb(&img).unwrap();
 
-        // Wrong passphrase must fail authentication even after RS recovery.
         assert_eq!(
             unpack_vault_v2(&damaged_png, "wrong-key"),
             Err(VaultError::AuthFailed)
         );
-
-        // Correct passphrase repairs every corrupted pixel byte and recovers exact TS!
         let report = unpack_vault_v2(&damaged_png, "secret-broadcast-key").unwrap();
         assert_eq!(report.payload, ts);
         assert!(report.encrypted);
         assert!(report.bytes_corrected >= 120);
+
+        // Auth downgrade rejected: plaintext vault must fail when passphrase is supplied!
+        let plain_png = pack_vault_v2_with_opts(&ts, "", 120, None, 0).unwrap();
+        assert_eq!(
+            unpack_vault_v2(&plain_png, "expected-key"),
+            Err(VaultError::AuthFailed)
+        );
     }
 
     #[test]
-    fn lsb_stego_hides_and_extracts_secret_message_invisibly() {
-        // Build a synthetic 64x64 gradient cover PNG.
+    fn lsb_stego_hides_extracts_blocks_downgrade_and_crafted_len() {
         let mut pixels = Vec::with_capacity(64 * 64 * 3);
         for y in 0..64u8 {
             for x in 0..64u8 {
@@ -952,27 +1176,52 @@ mod tests {
         .unwrap();
 
         let secret = "Streamstitch provenance: authentic 25fps capture, 0 splices detected.";
-        let stego = stego_embed_png(&cover, secret, "frame-key-42").unwrap();
+        let stego = stego_embed_png_with_opts(
+            &cover,
+            secret,
+            "frame-key-42",
+            Some([9; 12]),
+            10_000,
+        )
+        .unwrap();
 
-        // Every RGB byte differs by at most 1 (completely invisible to human eye).
         let stego_img = decode_png_rgb_with_limit(&stego, MAX_DECODED_IMAGE_BYTES).unwrap();
         for (&a, &b) in pixels.iter().zip(stego_img.pixels.iter()) {
             assert!(a.abs_diff(b) <= 1);
         }
-
-        // Wrong key rejected.
         assert_eq!(
             stego_extract_png(&stego, "wrong-key"),
             Err(VaultError::AuthFailed)
         );
 
-        // Correct key recovers exact message.
         let rep = stego_extract_png(&stego, "frame-key-42").unwrap();
         assert_eq!(rep.message, secret);
         assert!(rep.encrypted);
         assert!(rep.authenticated);
 
-        // Diff PNG highlights the exact modified bits.
+        // Plaintext stego: authenticated must be false, and supplying a passphrase must reject!
+        let plain_stego = stego_embed_png_with_opts(&cover, secret, "", None, 0).unwrap();
+        let plain_rep = stego_extract_png(&plain_stego, "").unwrap();
+        assert!(!plain_rep.authenticated);
+        assert_eq!(
+            stego_extract_png(&plain_stego, "expected-key"),
+            Err(VaultError::AuthFailed)
+        );
+
+        // Crafted msg_len = 0xFFFFFFFF must return Err(Truncated), NEVER overflow/panic!
+        let mut crafted_pixels = pixels.clone();
+        let mut bad_hdr = [0u8; STEGO_HDR_LEN];
+        bad_hdr[0..8].copy_from_slice(STEGO_MAGIC);
+        bad_hdr[25..29].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+        embed_lsb_bits(&mut crafted_pixels, &bad_hdr).unwrap();
+        let crafted_png = encode_png_rgb(&RgbImage {
+            width: 64,
+            height: 64,
+            pixels: crafted_pixels,
+        })
+        .unwrap();
+        assert_eq!(stego_extract_png(&crafted_png, ""), Err(VaultError::Truncated));
+
         let diff = stego_diff_png(&cover, &stego).unwrap();
         let diff_img = decode_png_rgb_with_limit(&diff, MAX_DECODED_IMAGE_BYTES).unwrap();
         assert!(diff_img.pixels.iter().any(|&v| v == 255));

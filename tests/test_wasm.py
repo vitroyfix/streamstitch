@@ -62,6 +62,7 @@ class TestStreamWasmExecution(unittest.TestCase):
                     const timelineBefore = wasm.tsTimeline(jumpTs);
                     const fixedTs = wasm.tsFix(jumpTs);
                     const auditAfter = wasm.tsAudit(fixedTs);
+                    const autopsy = wasm.tsAutopsy(jumpTs, fixedTs);
                     const fixedMp4 = wasm.tsRepairToMp4(jumpTs);
 
                     // Chaos fault injection on clean stream
@@ -85,6 +86,7 @@ class TestStreamWasmExecution(unittest.TestCase):
                       auditBefore,
                       auditAfter,
                       auditChaos,
+                      autopsy,
                       timelineCount: timelineBefore.events.length,
                       pngExact,
                     }}));
@@ -108,6 +110,18 @@ class TestStreamWasmExecution(unittest.TestCase):
             self.assertGreaterEqual(summary["auditChaos"]["jump_count"], 1)
             self.assertGreater(summary["timelineCount"], 100)
             self.assertTrue(summary["pngExact"], "WASM PNG carrier round-trip mismatch")
+            self.assertTrue(summary["autopsy"]["all_payloads_identical"])
+            self.assertTrue(summary["autopsy"]["only_timestamps_modified"])
+            self.assertGreater(summary["autopsy"]["video_frames_total"], 0)
+            self.assertEqual(
+                summary["autopsy"]["video_frames_identical"],
+                summary["autopsy"]["video_frames_total"],
+            )
+            self.assertEqual(
+                summary["autopsy"]["video_digest_before"],
+                summary["autopsy"]["video_digest_after"],
+            )
+            self.assertGreater(summary["autopsy"]["bytes_changed"], 0)
 
             # Byte-identical tsFix parity with Python reference
             want_ts = tsfix.fix_timestamps(FIXTURE_JUMP.read_bytes())
@@ -117,6 +131,15 @@ class TestStreamWasmExecution(unittest.TestCase):
             mp4_report = diag_out.analyze_mp4(fixed_mp4_out.read_bytes())
             self.assertEqual(len(mp4_report["tracks"]), 2)
             self.assertEqual(mp4_report["tracks"][0]["outlier_count"], 0)
+
+    def test_web_serve_blocks_path_traversal(self) -> None:
+        serve = _load(ROOT / "web" / "serve.py", "streamstitch_web_serve_test")
+        self.assertIsNotNone(serve.resolve_safe_path("/"))
+        self.assertIsNotNone(serve.resolve_safe_path("/index.html"))
+        self.assertIsNone(serve.resolve_safe_path("/fixtures/../../../etc/passwd"))
+        self.assertIsNone(serve.resolve_safe_path("/fixtures/%2e%2e/%2e%2e/%2e%2e/etc/passwd"))
+        self.assertIsNone(serve.resolve_safe_path("/wasm/../../Cargo.toml"))
+        self.assertIsNone(serve.resolve_safe_path("/../Cargo.toml"))
 
 
 if __name__ == "__main__":

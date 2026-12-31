@@ -668,6 +668,8 @@ function pushRecent(recentSteps: Map<number, number[]>, pid: number, step: numbe
  */
 export class TsFixer {
   private offset = 0;
+  private readonly applied = new Map<number, number>();
+  private videoPid: number | null = null;
   private readonly recentSteps = new Map<number, number[]>();
   private readonly prevOut = new Map<number, number>();
   private readonly pmtPids = new Set<number>();
@@ -734,30 +736,47 @@ export class TsFixer {
           if (parsed !== null) {
             const { pts, dts, ptsOff, dtsOff, timeline } = parsed;
             this.stats.pesTimestamps += 1;
-            let corrected = mod33(timeline - this.offset);
-            if (detectsJumps(buf[payload + 3]!, pid, this.audioPrivatePids)) {
+            const streamId = buf[payload + 3]!;
+            let own =
+              (this.videoPid !== null ? this.applied.get(this.videoPid) : undefined) ??
+              this.offset;
+            if (detectsJumps(streamId, pid, this.audioPrivatePids)) {
+              if (
+                this.videoPid === null &&
+                streamId >= VIDEO_STREAM_ID_MIN &&
+                streamId <= VIDEO_STREAM_ID_MAX
+              ) {
+                this.videoPid = pid;
+              }
+              own = this.applied.get(pid) ?? this.offset;
               const prev = this.prevOut.get(pid);
               if (prev !== undefined) {
+                const corrected = mod33(timeline - own);
                 const step = mod33(corrected - prev);
                 const stepSigned = signedDelta(prev, corrected);
                 if (isJump(stepSigned, pid, this.recentSteps)) {
-                  const typ = typicalFor(pid, this.recentSteps);
-                  this.offset = mod33(this.offset + step - typ);
-                  corrected = mod33(timeline - this.offset);
-                  this.stats.jumps += 1;
-                  // Do not update recent_steps on a jump.
+                  const sharedStep = signedDelta(prev, mod33(timeline - this.offset));
+                  if (!isJump(sharedStep, pid, this.recentSteps)) {
+                    own = this.offset;
+                  } else {
+                    const typ = typicalFor(pid, this.recentSteps);
+                    own = mod33(own + step - typ);
+                    this.offset = own;
+                    this.stats.jumps += 1;
+                  }
                 } else if (stepSigned > 0) {
                   pushRecent(this.recentSteps, pid, stepSigned);
                 }
               }
-              this.prevOut.set(pid, corrected);
+              this.applied.set(pid, own);
+              this.prevOut.set(pid, mod33(timeline - own));
             }
 
             if (pts !== null && ptsOff !== null) {
-              writePts(buf, ptsOff, mod33(pts - this.offset), (buf[ptsOff]! >> 4) & 0xf);
+              writePts(buf, ptsOff, mod33(pts - own), (buf[ptsOff]! >> 4) & 0xf);
             }
             if (dts !== null && dtsOff !== null) {
-              writePts(buf, dtsOff, mod33(dts - this.offset), (buf[dtsOff]! >> 4) & 0xf);
+              writePts(buf, dtsOff, mod33(dts - own), (buf[dtsOff]! >> 4) & 0xf);
             }
           }
         }
@@ -767,7 +786,11 @@ export class TsFixer {
     const pOff = pcrOffset(buf, base);
     if (pOff !== null && pOff + 6 <= packetEnd) {
       const pcrBase = readPcrBase(buf, pOff);
-      writePcrBase(buf, pOff, mod33(pcrBase - this.offset));
+      const pcrApply =
+        this.applied.get(pid) ??
+        (this.videoPid !== null ? this.applied.get(this.videoPid) : undefined) ??
+        this.offset;
+      writePcrBase(buf, pOff, mod33(pcrBase - pcrApply));
       this.stats.pcrsAdjusted += 1;
     }
 
@@ -1006,7 +1029,7 @@ export interface PidAudit {
 }
 
 export interface AuditFinding {
-  kind: "forward_jump" | "backward_jump" | "pcr_jump" | "continuity_gap";
+  kind: "forward_jump" | "backward_jump" | "pcr_jump" | "continuity_gap" | "invalid_sync";
   packetIndex: number;
   pid: number;
   deltaTicks?: number;
@@ -1030,7 +1053,7 @@ export interface AuditReport {
   avSkewDriftMs: number | null;
   maxPcrDriftMs: number | null;
   findings: AuditFinding[];
-  verdict: "clean" | "anomalies_detected";
+  verdict: "clean" | "anomalies_detected" | "invalid_stream";
 }
 
 export interface AuditPolicy {
@@ -1071,9 +1094,19 @@ export function auditMpegTs(data: Uint8Array): AuditReport {
   let finalAvSkewMs: number | null = null;
   let maxAvSkewMs: number | null = null;
 
+  let validSyncPackets = 0;
+  let badSyncPackets = 0;
+
   for (let idx = 0; idx < nPackets; idx++) {
     const base = idx * TS_PACKET_SIZE;
-    if (data[base] !== 0x47) continue;
+    if (data[base] !== 0x47) {
+      badSyncPackets += 1;
+      if (badSyncPackets <= 8) {
+        findings.push({ kind: "invalid_sync", packetIndex: idx, pid: 0 });
+      }
+      continue;
+    }
+    validSyncPackets += 1;
     const pid = ((data[base + 1]! & 0x1f) << 8) | data[base + 2]!;
     const pusi = (data[base + 1]! >> 6) & 0x01;
     const afc = (data[base + 3]! >> 4) & 0x03;
@@ -1246,9 +1279,11 @@ export function auditMpegTs(data: Uint8Array): AuditReport {
       : null;
   const maxPcrDriftMs = maxPcrDriftTicks !== null ? maxPcrDriftTicks / 90.0 : null;
   const verdict =
-    jumpCount === 0 && pcrJumpCount === 0 && continuityErrorCount === 0
-      ? "clean"
-      : "anomalies_detected";
+    validSyncPackets === 0 || badSyncPackets > 0
+      ? "invalid_stream"
+      : jumpCount === 0 && pcrJumpCount === 0 && continuityErrorCount === 0
+        ? "clean"
+        : "anomalies_detected";
 
   return {
     packets: nPackets,
@@ -1274,6 +1309,9 @@ export function evaluateAuditPolicy(
   policy: AuditPolicy,
 ): string[] {
   const violations: string[] = [];
+  if (report.verdict === "invalid_stream") {
+    violations.push("invalid_stream: no valid 0x47 MPEG-TS packets or bad sync bytes");
+  }
   if (policy.maxJumps !== undefined && report.jumpCount > policy.maxJumps) {
     violations.push(`jumpCount ${report.jumpCount} > maxJumps ${policy.maxJumps}`);
   }

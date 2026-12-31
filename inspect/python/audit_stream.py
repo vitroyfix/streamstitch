@@ -197,10 +197,17 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
     final_av_skew_ms: Optional[float] = None
     max_av_skew_ms: Optional[float] = None
 
+    valid_sync_packets = 0
+    bad_sync_packets = 0
+
     for idx in range(n_packets):
         pkt = data[idx * TS_PACKET_SIZE : (idx + 1) * TS_PACKET_SIZE]
         if pkt[0] != TS_SYNC:
+            bad_sync_packets += 1
+            if bad_sync_packets <= 8:
+                findings.append({"kind": "invalid_sync", "packet_index": idx, "pid": 0})
             continue
+        valid_sync_packets += 1
         pid = ((pkt[1] & 0x1F) << 8) | pkt[2]
         pusi = (pkt[1] >> 6) & 0x01
         afc = (pkt[3] >> 4) & 0x03
@@ -379,11 +386,12 @@ def audit_mpegts(data: bytes) -> dict[str, Any]:
         max_pcr_drift_ticks / 90.0 if max_pcr_drift_ticks is not None else None
     )
 
-    verdict = (
-        "clean"
-        if jump_count == 0 and pcr_jump_count == 0 and continuity_error_count == 0
-        else "anomalies_detected"
-    )
+    if valid_sync_packets == 0 or bad_sync_packets > 0:
+        verdict = "invalid_stream"
+    elif jump_count == 0 and pcr_jump_count == 0 and continuity_error_count == 0:
+        verdict = "clean"
+    else:
+        verdict = "anomalies_detected"
 
     return {
         "format": "mpegts",
@@ -448,6 +456,8 @@ def evaluate_policy(report: dict[str, Any], policy: dict[str, Any]) -> list[str]
     violations: list[str] = []
     fmt = report.get("format", "mpegts")
     if fmt == "mpegts":
+        if report.get("verdict") == "invalid_stream":
+            violations.append("invalid_stream: no valid 0x47 MPEG-TS packets or bad sync bytes")
         if policy.get("max_jumps") is not None and report["jump_count"] > policy["max_jumps"]:
             violations.append(
                 f"jump_count {report['jump_count']} > max_jumps {policy['max_jumps']}"

@@ -318,6 +318,56 @@ def build_ac3_pmt_jump_stream(jump_ticks: int = JUMP_0P6S) -> bytes:
     return b"".join(packets)
 
 
+def build_audio_only_splice_stream(
+    jump_ticks: int = 90_000, *, second_synced_jump: int = 0
+) -> bytes:
+    """25 fps video (0x100) + 48 kHz audio (0x101) + subtitle (0x200, 0xBD) with an audio-only splice."""
+    vpid, apid, spid = 0x100, 0x101, 0x200
+    vstep, astep = 3600, 1920
+    packets: list[bytes] = []
+    sub_cc = 0
+    for i in range(40):
+        v_pts = 90_000 + i * vstep
+        v_dts = v_pts - 3000
+        a_pts = 90_000 + i * astep
+        if i >= 15:
+            a_pts += jump_ticks
+        if second_synced_jump and i >= 28:
+            v_pts += second_synced_jump
+            v_dts += second_synced_jump
+            a_pts += second_synced_jump
+        packets.append(
+            make_pes_packet(
+                vpid, i & 0x0F, pts=v_pts, dts=v_dts, pcr_base=v_dts, stream_id=0xE0
+            )
+        )
+        packets.append(make_pes_packet(apid, i & 0x0F, pts=a_pts, stream_id=0xC0))
+        if i in (2, 20, 34):
+            packets.append(
+                make_pes_packet(spid, sub_cc & 0x0F, pts=v_pts, stream_id=0xBD)
+            )
+            sub_cc += 1
+    return b"".join(packets)
+
+
+def build_interleave_lag_stream(jump_ticks: int = 90_000) -> bytes:
+    """Video jumps at frame 15 while audio crosses the same splice 5 frames later (200 ms lag)."""
+    vpid, apid = 0x100, 0x101
+    vstep, astep = 3600, 1920
+    packets: list[bytes] = []
+    for i in range(32):
+        v_pts = 90_000 + i * vstep + (jump_ticks if i >= 15 else 0)
+        v_dts = v_pts - 3000
+        a_pts = 90_000 + i * astep + (jump_ticks if i >= 20 else 0)
+        packets.append(
+            make_pes_packet(
+                vpid, i & 0x0F, pts=v_pts, dts=v_dts, pcr_base=v_dts, stream_id=0xE0
+            )
+        )
+        packets.append(make_pes_packet(apid, i & 0x0F, pts=a_pts, stream_id=0xC0))
+    return b"".join(packets)
+
+
 def build_carrier_segment(n_packets: int = 8, seed: int = 42) -> bytes:
     """Deterministic fake TS payload (sync + patterned body) for PNG packing."""
     out = bytearray()
@@ -352,6 +402,9 @@ def write_cross_fixtures(out_dir: Path) -> dict:
     sparse_jump = build_sparse_track_stream(JUMP_0P6S)
     rollover_healthy = build_rollover_healthy_stream()
     ac3_pmt_jump = build_ac3_pmt_jump_stream()
+    audio_only_splice = build_audio_only_splice_stream()
+    audio_then_synced = build_audio_only_splice_stream(second_synced_jump=540_000)
+    interleave_lag = build_interleave_lag_stream()
 
     segment = build_carrier_segment()
     png0 = pack.segment_to_png(segment, filter_type=0)
@@ -370,6 +423,12 @@ def write_cross_fixtures(out_dir: Path) -> dict:
         "ts_rollover_healthy.python.ts": tsfix.fix_timestamps(rollover_healthy),
         "ts_ac3_pmt_jump.in.ts": ac3_pmt_jump,
         "ts_ac3_pmt_jump.python.ts": tsfix.fix_timestamps(ac3_pmt_jump),
+        "ts_audio_only_splice.in.ts": audio_only_splice,
+        "ts_audio_only_splice.python.ts": tsfix.fix_timestamps(audio_only_splice),
+        "ts_audio_then_synced.in.ts": audio_then_synced,
+        "ts_audio_then_synced.python.ts": tsfix.fix_timestamps(audio_then_synced),
+        "ts_interleave_lag.in.ts": interleave_lag,
+        "ts_interleave_lag.python.ts": tsfix.fix_timestamps(interleave_lag),
         "carrier_segment.ts": segment,
         "carrier_filter0.png": png0,
         "carrier_filter4.png": png4,

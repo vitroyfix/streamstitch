@@ -37,6 +37,8 @@ class TestPixelVaultAndStego(unittest.TestCase):
                     "160",
                     "--passphrase",
                     "pitch-demo-2026",
+                    "--kdf-iters",
+                    "10000",
                     str(src),
                     str(vault_png),
                 ],
@@ -87,6 +89,8 @@ class TestPixelVaultAndStego(unittest.TestCase):
                     secret,
                     "--passphrase",
                     "stego-key",
+                    "--kdf-iters",
+                    "10000",
                     str(vault_png),
                     str(stego_png),
                 ],
@@ -129,11 +133,20 @@ class TestPixelVaultAndStego(unittest.TestCase):
                       new Uint8Array(readFileSync("{WASM_PATH.resolve().as_posix()}"))
                     );
 
-                    // 1. PixelVault v2: pack -> corrupt 90 contiguous pixel bytes -> RS recover!
+                    // 1. PixelVault v3: pack -> obliterate top-left header + 90 body bytes -> RS recover!
                     const orig = Uint8Array.from({{ length: 188 * 16 }}, (_, i) => (i * 19 + 5) & 0xff);
                     const vPng = wasm.vaultPack(orig, "rs-secret", 160);
+                    const vPng2 = wasm.vaultPack(orig, "rs-secret", 160);
+                    let distinctSaltCiphertexts = vPng.length !== vPng2.length;
+                    if (!distinctSaltCiphertexts) {{
+                      for (let i = 0; i < vPng.length; i++) {{
+                        if (vPng[i] !== vPng2[i]) {{ distinctSaltCiphertexts = true; break; }}
+                      }}
+                    }}
                     const dec = wasm.pngDecodeRgb(vPng);
-                    const mid = Math.floor(dec.pixels.length / 2);
+                    // Obliterate the first header copy completely + scribble across body
+                    for (let i = 0; i < 96; i++) dec.pixels[i] ^= 0xff;
+                    const mid = Math.floor(dec.pixels.length / 3);
                     for (let i = 0; i < 90; i++) dec.pixels[mid + i] ^= 0xff;
                     const damagedPng = wasm.pngEncodeRgb(dec.pixels, dec.width, dec.height);
 
@@ -142,6 +155,15 @@ class TestPixelVaultAndStego(unittest.TestCase):
                       wasm.vaultUnpack(damagedPng, "nope");
                     }} catch {{
                       wrongPassRejected = true;
+                    }}
+
+                    // Plaintext downgrade must be rejected when passphrase is supplied
+                    const plainVault = wasm.vaultPack(orig, "", 160);
+                    let downgradeRejected = false;
+                    try {{
+                      wasm.vaultUnpack(plainVault, "expected-secret");
+                    }} catch {{
+                      downgradeRejected = true;
                     }}
 
                     const recovered = wasm.vaultUnpack(damagedPng, "rs-secret");
@@ -170,6 +192,8 @@ class TestPixelVaultAndStego(unittest.TestCase):
                     const diffLit = diffPixels.some((v) => v === 255);
 
                     writeFileSync("{out_json.as_posix()}", JSON.stringify({{
+                      distinctSaltCiphertexts,
+                      downgradeRejected,
                       wrongPassRejected,
                       vaultExact,
                       bytesCorrected: recovered.bytesCorrected,
@@ -191,6 +215,8 @@ class TestPixelVaultAndStego(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             res = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertTrue(res["distinctSaltCiphertexts"])
+            self.assertTrue(res["downgradeRejected"])
             self.assertTrue(res["wrongPassRejected"])
             self.assertTrue(res["vaultExact"])
             self.assertGreaterEqual(res["bytesCorrected"], 90)
