@@ -128,3 +128,11 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Cause:** Some encoders put about 0.7 s of audio in each PES. A PID with no history was judged by the video's 40 ms step, so its first audio step looked like a splice. A step judged as a jump is never learned, so every later block was "repaired" as well. Ads also arrive on new PIDs, which were never checked against anything. The audit only looked at steps, so sliding audio was invisible to it.
 
 **Fix:** A `Timeline` class, shared by the repairer and the auditor, accepts a long forward step when the other tracks advanced equally, and places new and returning PIDs against the output clock. The audit reports `av_desync`. The proxies now pass encrypted segments through untouched (ciphertext packets that happened to start with `0x47` could have been edited) and keep `#EXT-X-DISCONTINUITY` when a playlist has a key. Regression tests in `tests/test_real_world_cadence.py` rebuild these patterns from synthetic packets.
+
+### Studio graph marked healthy audio as faults
+
+**Symptom:** On a stream with 0.68 s audio blocks, the oscilloscope drew a red dot on every audio point, although the audit reported no jump there.
+
+**Cause:** The graph used its own fixed 500 ms limit instead of the audit's findings.
+
+**Fix:** Dots, badges and the tooltip alert now come from the matching audit (original or repaired), keyed by track and packet. The threshold line moves above the longest normal block when that block exceeds 500 ms.

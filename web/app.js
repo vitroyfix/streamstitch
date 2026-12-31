@@ -394,6 +394,25 @@ function updatePlayheadOverlay() {
   ph.style.transform = `translateX(${x.toFixed(1)}px)`;
 }
 
+const BASE_THRESHOLD_MS = 500;
+
+/** Keys of the points the auditor judged to be jumps; long steps alone are not faults. */
+function jumpKeys(audit) {
+  const keys = new Set();
+  for (const f of audit?.findings ?? []) {
+    if (f.kind === "pcr_jump") keys.add(`pcr:${f.pid}:${f.packet_index}`);
+    else if (f.kind === "forward_jump" || f.kind === "backward_jump") {
+      keys.add(`pes:${f.pid}:${f.packet_index}`);
+    }
+  }
+  return keys;
+}
+
+/** Longest normal step of any track, in ms (some encoders send 0.7 s audio blocks). */
+function longestTypicalMs(audit) {
+  return Math.max(0, ...(audit?.pids ?? []).map((p) => (p.typical_step_ticks ?? 0) / 90));
+}
+
 function drawScope() {
   const canvas = $("scope-canvas");
   const tooltip = $("scope-tooltip");
@@ -476,6 +495,7 @@ function drawScope() {
     datasets.push({
       label: "original",
       timeline: state.inputTimeline,
+      jumps: jumpKeys(state.inputAudit),
       alpha: state.scopeMode === "overlay" ? 0.5 : 1.0,
       dashed: state.scopeMode === "overlay",
       fill: state.scopeMode === "input",
@@ -485,6 +505,7 @@ function drawScope() {
     datasets.push({
       label: "repaired",
       timeline: state.healedTimeline,
+      jumps: jumpKeys(state.healedAudit),
       alpha: 1.0,
       dashed: false,
       fill: true,
@@ -555,7 +576,13 @@ function drawScope() {
           points: [],
         });
       }
-      byKey.get(key).points.push({ idx: ev.idx, stepTicks: ev.step, stepMs, tl: ev.tl });
+      byKey.get(key).points.push({
+        idx: ev.idx,
+        stepTicks: ev.step,
+        stepMs,
+        tl: ev.tl,
+        isJump: ds.jumps.has(`${ev.kind}:${ev.pid}:${ev.idx}`),
+      });
     }
     for (const s of byKey.values()) series.push(s);
   }
@@ -567,11 +594,23 @@ function drawScope() {
     ? Math.max(80, Math.ceil((maxObservedMs * 1.45) / 20) * 20)
     : Math.max(600, Math.min(maxObservedMs * 1.18, 2600));
 
+  // Raise the line when a track's normal block is itself longer than 500 ms.
+  const typicalMs = longestTypicalMs(activeAudit);
+  const longBlocks = typicalMs > BASE_THRESHOLD_MS;
+  const thresholdMs = longBlocks
+    ? Math.round(BASE_THRESHOLD_MS + typicalMs)
+    : BASE_THRESHOLD_MS;
+  const thresholdText = longBlocks
+    ? `Threshold: +${thresholdMs} ms (normal blocks are ${Math.round(typicalMs)} ms)`
+    : `Threshold: +${BASE_THRESHOLD_MS} ms`;
+
   $("scope-scale").textContent = isCleanZoomedY
     ? `Auto-scaled Y (0–${Math.round(yMax)} ms) · all deltas healthy (< 500 ms threshold)`
     : peakClampedMs > 0
-      ? `Threshold: +500 ms · peak spike ${(peakClampedMs / 1000).toFixed(2)} s (clamped at 2.6 s)`
-      : `Threshold: +500 ms (45,000 ticks @ 90 kHz)`;
+      ? `${thresholdText} · peak spike ${(peakClampedMs / 1000).toFixed(2)} s (clamped at 2.6 s)`
+      : longBlocks
+        ? thresholdText
+        : `${thresholdText} (45,000 ticks @ 90 kHz)`;
 
   const zeroY = pad.top + plotH * 0.84;
   const yToPx = (ms) => {
@@ -589,9 +628,9 @@ function drawScope() {
   ctx.rect(pad.left, pad.top, plotW, plotH);
   ctx.clip();
 
-  // Danger zone subtle crimson tint above +500 ms threshold
-  if (500 <= yMax) {
-    const thrY = yToPx(500);
+  // Danger zone subtle crimson tint above the jump threshold
+  if (thresholdMs <= yMax) {
+    const thrY = yToPx(thresholdMs);
     const dangerGrad = ctx.createLinearGradient(0, pad.top, 0, thrY);
     dangerGrad.addColorStop(0, isLight ? "rgba(220, 38, 38, 0.10)" : "rgba(239, 68, 68, 0.12)");
     dangerGrad.addColorStop(1, isLight ? "rgba(220, 38, 38, 0.01)" : "rgba(239, 68, 68, 0.02)");
@@ -602,7 +641,7 @@ function drawScope() {
   // Horizontal graticule lines
   const yTicks = isCleanZoomedY
     ? [0, 20, 40, Math.round(yMax * 0.65), Math.round(yMax)]
-    : [0, 40, 250, 500, Math.round(yMax)];
+    : [0, 40, 250, 500, thresholdMs, Math.round(yMax)];
   const seenY = new Set();
   for (const ms of yTicks) {
     if (ms > yMax || seenY.has(ms)) continue;
@@ -628,9 +667,9 @@ function drawScope() {
     ctx.stroke();
   }
 
-  // Jump threshold dashed line (+500 ms) — place label on left so it avoids mid/right spike badges
-  if (500 <= yMax) {
-    const thrY = yToPx(500);
+  // Jump threshold dashed line — place label on left so it avoids mid/right spike badges
+  if (thresholdMs <= yMax) {
+    const thrY = yToPx(thresholdMs);
     ctx.save();
     ctx.strokeStyle = isLight ? "rgba(220, 38, 38, 0.68)" : "rgba(239, 68, 68, 0.72)";
     ctx.lineWidth = 1.25;
@@ -642,7 +681,7 @@ function drawScope() {
     ctx.fillStyle = pal.faultLabel;
     ctx.font = '600 10px "JetBrains Mono", monospace';
     ctx.textAlign = "left";
-    ctx.fillText(plotW < 380 ? "+500 ms" : "JUMP THRESHOLD +500 ms", pad.left + 8, thrY - 5);
+    ctx.fillText(plotW < 380 ? `+${thresholdMs} ms` : `JUMP THRESHOLD +${thresholdMs} ms`, pad.left + 8, thrY - 5);
     ctx.restore();
   }
 
@@ -743,10 +782,10 @@ function drawScope() {
     });
     ctx.stroke();
 
-    // Outlier spike callout rings (> 500 ms)
+    // Callout rings on the points the auditor flagged
     ctx.shadowBlur = 0;
     for (const pt of s.points) {
-      if (Math.abs(pt.stepMs) > 500 && pt.idx >= winMin && pt.idx <= winMax) {
+      if (pt.isJump && pt.idx >= winMin && pt.idx <= winMax) {
         const x = xToPx(pt.idx);
         const y = yToPx(pt.stepMs);
         ctx.fillStyle = "rgba(239, 68, 68, 0.25)";
@@ -859,7 +898,7 @@ function drawScope() {
 
   // Floating glassmorphic tooltip
   if (best) {
-    const isJump = Math.abs(best.stepMs) > 500;
+    const isJump = best.isJump;
     const pidHex = `0x${best.pid.toString(16).padStart(4, "0")}`;
     tooltip.innerHTML = `
       <div class="tt-head">
