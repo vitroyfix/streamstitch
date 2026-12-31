@@ -160,3 +160,13 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Cause:** The speed estimate was a plain moving average, so one very fast download outweighed many slow ones.
 
 **Fix:** A slower measurement replaces the estimate at once; a faster one only moves it part of the way. Building the card also moved to a background thread, because it delayed downloads at startup.
+
+### Stadium box: browsers stopped playing after a few seconds
+
+**Symptom:** Chromium's built-in HLS player paused or failed, at random, on a stream that ffmpeg played without errors. With six players running at once, all six stopped.
+
+**Cause:** Two faults. The output playlist listed about 5.6 s, less than the three target durations HLS requires, so a player that fell slightly behind lost pieces for good. And lost pieces left holes of about 0.13 s in the sound, which that player does not step over.
+
+**Fix:** The playlist lists 30 s. `SilenceFiller` closes holes in AAC sound of up to 2 s with silent blocks and leaves healthy sound byte-identical. The crew page restarts its preview if it is stuck at a hole.
+
+**Lesson:** The first version of the filler wrote PTS marker bits `0` instead of `2`. ffmpeg accepted it and every browser player failed. ffmpeg decoding cleanly does not prove that a stream is valid.

@@ -14,6 +14,12 @@ PAT_PID = 0
 TICKS_PER_SEC = 90_000
 H264_STREAM_TYPE = 0x1B
 AAC_STREAM_TYPE = 0x0F
+PTS_MASK = (1 << 33) - 1
+PTS_ONLY_PREFIX = 0x2  # marker bits; browsers reject the sound without them
+AAC_BLOCK_SAMPLES = 1024
+AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 1, 1, 1)
+SMALLEST_HOLE_BLOCKS = 1.0
+LONGEST_HOLE_S = 2.0
 NAL_SLICE = 1
 NAL_IDR = 5
 
@@ -152,6 +158,119 @@ class ContinuityJoiner:
             out[base + 3] = (out[base + 3] & 0xF0) | cc
             self._last[pid] = cc
         return bytes(out)
+
+
+def _adts_length(es: bytes, pos: int) -> int:
+    """Length of the AAC block at `pos`, or 0 when there is none."""
+    if pos + 7 > len(es) or es[pos] != 0xFF or es[pos + 1] & 0xF6 != 0xF0:
+        return 0
+    return (es[pos + 3] & 3) << 11 | es[pos + 4] << 3 | es[pos + 5] >> 5
+
+
+def _adts_format(block: bytes) -> tuple[int, int]:
+    """(sample rate and profile bits, channel bits), to compare two streams."""
+    return block[2], block[3] & 0xC0
+
+
+def silent_block(card: bytes, audio_pid: int) -> Optional[bytes]:
+    """One AAC block of silence, taken from the middle of the signal-lost card."""
+    es = bytearray()
+    for base in packets(card):
+        if _pid(card, base) == audio_pid:
+            body = _payload(card, base)
+            if _starts_unit(card, base):
+                body += 9 + card[body + 8]
+            es += card[body : base + PACKET]
+    blocks, pos = [], 0
+    while size := _adts_length(es, pos):
+        blocks.append(bytes(es[pos : pos + size]))
+        pos += size
+    return blocks[len(blocks) // 2] if blocks else None
+
+
+def _audio_packets(pid: int, pts: int, es: bytes) -> list[bytearray]:
+    """Wrap AAC blocks in one PES and split it into packets."""
+    stamp = bytearray(5)
+    tsfix._write_pts(stamp, 0, pts, PTS_ONLY_PREFIX)
+    pes = b"\x00\x00\x01\xc0" + (len(es) + 8).to_bytes(2, "big") + b"\x80\x80\x05" + stamp + es
+    out = []
+    for pos in range(0, len(pes), PACKET - 4):
+        part = pes[pos : pos + PACKET - 4]
+        spare = PACKET - 4 - len(part)
+        head = bytearray([SYNC, (0x40 if pos == 0 else 0) | pid >> 8, pid & 0xFF, 0x30 if spare else 0x10])
+        if spare:
+            head.append(spare - 1)
+            if spare > 1:
+                head += b"\x00" + b"\xff" * (spare - 2)
+        out.append(head + part)
+    return out
+
+
+class SilenceFiller:
+    """
+    Close short holes in AAC sound with silence.
+
+    Lost pieces leave the sound a little shorter than the picture, and some
+    players stop for good at such a hole. Anything it cannot parse is left alone.
+    """
+
+    def __init__(self, audio_pid: int, silence: bytes) -> None:
+        self._pid = audio_pid
+        self._silence = silence
+        self._ticks = AAC_BLOCK_SAMPLES * TICKS_PER_SEC / AAC_RATES[silence[2] >> 2 & 0x0F]
+        self._pts: Optional[int] = None
+        self._es = bytearray()
+        self._skip = 0  # bytes of a block that began in the previous unit
+        self._cc_shift = 0
+        self.filled_ticks = 0
+
+    def _end_of_unit(self) -> Optional[float]:
+        """When the sound received so far ends."""
+        if self._pts is None:
+            return None
+        pos, count = self._skip, 0
+        while size := _adts_length(self._es, pos):
+            if _adts_format(self._es[pos : pos + 4]) != _adts_format(self._silence):
+                return None
+            pos += size
+            count += 1
+        if pos < len(self._es):  # not whole AAC blocks
+            return None
+        self._skip = pos - len(self._es)
+        return self._pts + count * self._ticks
+
+    def fill(self, data: bytes) -> bytes:
+        out = bytearray()
+        for base in packets(data):
+            packet = bytearray(data[base : base + PACKET])
+            if _pid(data, base) == self._pid:
+                body = _payload(data, base)
+                if _starts_unit(data, base):
+                    times = tsfix._parse_pes_timestamps(data, body, base + PACKET)
+                    pts = times[4] if times else None
+                    end = self._end_of_unit()
+                    if pts is not None and end is not None:
+                        for extra in self._bridge(int(end) & PTS_MASK, pts):
+                            extra[3] |= (packet[3] + self._cc_shift) & 0x0F
+                            self._cc_shift += 1
+                            out += extra
+                    if end is None:
+                        self._skip = 0
+                    self._pts = pts
+                    self._es.clear()
+                    body += 9 + data[body + 8] if body + 8 < base + PACKET else 0
+                self._es += data[body : base + PACKET]
+                packet[3] = packet[3] & 0xF0 | (packet[3] + self._cc_shift) & 0x0F
+            out += packet
+        return bytes(out)
+
+    def _bridge(self, end: int, pts: int) -> list[bytearray]:
+        hole = tsfix._signed_delta(end, pts)
+        if not SMALLEST_HOLE_BLOCKS * self._ticks <= hole <= LONGEST_HOLE_S * TICKS_PER_SEC:
+            return []
+        count = int(hole / self._ticks)
+        self.filled_ticks += int(count * self._ticks)
+        return _audio_packets(self._pid, end, self._silence * count)
 
 
 @dataclass(frozen=True)

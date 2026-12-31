@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Optional, Sequence
 
 import slate as slate_maker
-from ts_clip import ContinuityJoiner, Layout, cut_clip, looks_like_ts, read_layout, tsfix
+from ts_clip import ContinuityJoiner, Layout, SilenceFiller, cut_clip, looks_like_ts, read_layout, silent_block, tsfix
 
 WEB_PAGE = Path(__file__).resolve().parents[1] / "web" / "index.html"
 READ_CHUNK = 32 * 1024
@@ -39,7 +39,9 @@ MAX_PLAYLIST_BYTES = 2 * 1024 * 1024
 MAX_BUFFER_BYTES = 1024 * 1024 * 1024
 GONE_ATTEMPTS = 3  # a 404/410 this many times means the segment is lost
 SEGMENT_PATIENCE = 3.0  # target durations to spend on one segment before looking again
-LIVE_WINDOW = 6  # segments listed in the output playlist
+# The output playlist lists at least this much, so a viewer who falls behind can catch up.
+LIVE_WINDOW = 6  # segments
+LIVE_WINDOW_S = 30.0
 VARIANT_HEADROOM = 0.7  # use at most this share of the measured network speed
 SPEED_SMOOTHING = 0.4
 REPLAY_ENCODERS = 2
@@ -293,6 +295,7 @@ class StadiumBox:
         self._stop = threading.Event()
         self._fixer = tsfix.TsFixer()
         self._joiner = ContinuityJoiner()
+        self._filler: Optional[SilenceFiller] = None
         self._next_seq = 0
         self._was_slate = False
         self._replay_slots = threading.BoundedSemaphore(REPLAY_ENCODERS)
@@ -481,7 +484,11 @@ class StadiumBox:
             self._format = slate_maker.probe_format(body)
             if self._format is None:
                 self._event("error", "Could not read the video format, so there is no signal-lost card")
-        self._slate(self._target)
+        card = self._slate(self._target)
+        if card and self.layout and self.layout.audio_pid is not None:
+            silence = silent_block(card, self.layout.audio_pid)
+            if silence:
+                self._filler = SilenceFiller(self.layout.audio_pid, silence)
 
     def _slate(self, seconds: float) -> Optional[bytes]:
         with self._slate_lock:
@@ -546,6 +553,8 @@ class StadiumBox:
         # Joins made by the box itself also move the clock; they are not camera faults.
         jumps = 0 if spliced else self._fixer.stats.jumps - jumps_before
         body = self._joiner.join(fixed, spliced)
+        if self._filler:
+            body = self._filler.fill(body)
         with self.shared.lock:
             back = self._was_slate and not slate
             self._was_slate = slate
@@ -589,12 +598,16 @@ class StadiumBox:
             disc_seq = self.shared.dropped_discontinuities
         if not ring:
             return None
-        window = ring[-LIVE_WINDOW:]
+        size, seconds = 0, 0.0
+        while size < len(ring) and (size < LIVE_WINDOW or seconds < LIVE_WINDOW_S):
+            size += 1
+            seconds += ring[-size].duration
+        window = ring[-size:]
         disc_seq += sum(p.discontinuity for p in ring[: -len(window)])
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:3",
-            f"#EXT-X-TARGETDURATION:{max(math.ceil(p.duration) for p in ring)}",
+            f"#EXT-X-TARGETDURATION:{max(1, max(math.floor(p.duration + 0.5) for p in ring))}",
             f"#EXT-X-MEDIA-SEQUENCE:{window[0].seq}",
             f"#EXT-X-DISCONTINUITY-SEQUENCE:{disc_seq}",
         ]

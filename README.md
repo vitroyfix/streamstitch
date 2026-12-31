@@ -96,6 +96,7 @@ Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero
 
 - Pulls the stream ahead of time, retries, and resumes broken downloads where they stopped.
 - Repairs timestamps with `TsFixer` and republishes on a steady clock, a few seconds behind live (`--delay`).
+- Fills short holes in the sound with silence, because some browsers stop at them.
 - Shows a "signal lost" card in the stream's own size and sound format when nothing arrives in time, so players keep playing.
 - Drops to a lower quality when the network slows, if the source offers one.
 - Keeps the last minutes in memory (`--buffer`) for instant replay as MP4 or MPEG-TS, starting on a keyframe.

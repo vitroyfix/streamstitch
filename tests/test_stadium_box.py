@@ -18,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "box" / "python"))
 
+import slate  # noqa: E402
 import stadium_box  # noqa: E402
 import ts_clip  # noqa: E402
 
@@ -262,6 +263,43 @@ class StadiumBoxTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, 400)
             caught.exception.close()
 
+    def test_short_sound_hole_is_filled_with_silence(self) -> None:
+        layout = ts_clip.read_layout(self.segments[0])
+        card = slate.make_slate(slate.probe_format(self.segments[0]), layout, 1)
+        source = b"".join(self.segments[:4])
+        starts = [
+            b for b in ts_clip.packets(source) if ts_clip._pid(source, b) == layout.audio_pid and source[b + 1] & 0x40
+        ]
+        lost = range(starts[5], starts[6])
+        holed = b"".join(
+            source[b : b + 188]
+            for b in ts_clip.packets(source)
+            if not (b in lost and ts_clip._pid(source, b) == layout.audio_pid)
+        )
+
+        def filled(data: bytes) -> tuple[bytes, int]:
+            filler = ts_clip.SilenceFiller(layout.audio_pid, ts_clip.silent_block(card, layout.audio_pid))
+            half = len(data) // 376 * 188
+            return filler.fill(data[:half]) + filler.fill(data[half:]), filler.filled_ticks
+
+        def biggest_step(data: bytes) -> float:
+            run = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "packet=pts_time", "-of", "json", "-"],
+                input=data, capture_output=True, check=True,
+            )
+            times = [float(p["pts_time"]) for p in json.loads(run.stdout)["packets"]]
+            return max(b - a for a, b in zip(times, times[1:]))
+
+        self.assertEqual(filled(source), (source, 0), "healthy sound must not change by a single byte")
+        self.assertGreater(biggest_step(holed), 0.1)
+        fixed, _ = filled(holed)
+        self.assertLess(biggest_step(fixed), 0.045)
+        self.assertEqual(decode_errors(fixed), "")
+        # ffmpeg forgives wrong marker bits before a time stamp; browsers do not.
+        for base in ts_clip.packets(fixed):
+            if ts_clip._pid(fixed, base) == layout.audio_pid and fixed[base + 1] & 0x40:
+                self.assertEqual(fixed[ts_clip._payload(fixed, base) + 9] >> 4, 2)
+
     def test_missing_segment_and_end_of_recording(self) -> None:
         origin = FlakyOrigin(self.segments[:6])
         origin.vod = True
@@ -291,6 +329,15 @@ class PlaylistTest(unittest.TestCase):
         for speed, want in ((20e6, 6_000_000), (3e6, 1_000_000), (1e5, 1_000_000)):
             box.net.bits_per_sec = speed
             self.assertEqual(box._choose_variant(variants, variants[1]).bandwidth, want)
+
+    def test_playlist_leaves_room_to_catch_up(self) -> None:
+        box = stadium_box.StadiumBox(stadium_box.Settings("https://example.com/i.m3u8"))
+        for seq in range(100):
+            box.shared.ring.append(stadium_box.Published(seq, 1.05, b"", False, seq in (10, 90)))
+        text = box.playlist() or ""
+        self.assertIn("#EXT-X-TARGETDURATION:1\n", text)
+        self.assertGreaterEqual(text.count("#EXTINF") * 1.05, 30)
+        self.assertIn("#EXT-X-MEDIA-SEQUENCE:71\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n", text)
 
     def test_slowdown_is_believed_at_once(self) -> None:
         net = stadium_box.Downloader()
