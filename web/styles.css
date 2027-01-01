@@ -1539,6 +1539,13 @@ th.num {
   background: var(--ok);
 }
 
+.live-scope {
+  display: block;
+  width: 100%;
+  height: 240px;
+  background: var(--scope-bg);
+}
+
 .live-clock {
   display: block;
   width: 100%;
@@ -1599,4 +1606,8 @@ th.num {
 
 #panel-live .deck-grid > * {
   align-self: start;
+}
+
+#live-deck .panel-head {
+  min-height: 54px; /* both graphs start at the same height */
 }

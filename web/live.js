@@ -1,12 +1,16 @@
 // Live tab: paste an HLS link and watch it being repaired while it plays.
 // The server side (web/live_api.py) runs the stadium box.
 
-import { attachLive } from "/live-player.js";
+import { attachLive, watchPicture } from "/live-player.js";
+import { createLiveScope } from "/live-scope.js";
 
 const API = "/live-api";
 const POLL_MS = 1000;
 const FIRST_SEGMENTS = 2;
 const CAPTURE_SEC = 20;
+const ALIGN_MS = 250; // how often the unrepaired side is lined up at the start
+const ALIGN_TRIES = 40;
+const ALIGNED_MS = 300;
 const MIN_CLOCK_RANGE_SEC = 2;
 const GRAPH_PAD = { top: 14, right: 16, bottom: 14, left: 64 };
 const PLAYLIST_LINK = /^https?:\/\/\S+$/i;
@@ -22,7 +26,11 @@ const STATES = {
 };
 
 const $ = (id) => document.getElementById(id);
-let detach = null;
+let repaired = null; // the running players
+let original = null;
+let originalPicture = null;
+let alignTimer = 0;
+let scope = null;
 let replayUrl = null;
 let lastStatus = { state: "idle" };
 let showToast = () => {};
@@ -57,8 +65,10 @@ export async function startLive(url) {
 }
 
 function stopPlayer() {
-  detach?.();
-  detach = null;
+  stopOriginal();
+  scope.stop();
+  repaired?.stop();
+  repaired = null;
   $("live-video").hidden = true;
   $("live-placeholder").hidden = false;
 }
@@ -66,7 +76,44 @@ function stopPlayer() {
 function startPlayer() {
   $("live-video").hidden = false;
   $("live-placeholder").hidden = true;
-  detach = attachLive($("live-video"), `${API}/live/index.m3u8`);
+  repaired = attachLive($("live-video"), `${API}/live/index.m3u8`, { rescue: true });
+  $("btn-live-original").disabled = false;
+  scope.start();
+}
+
+// The stream without repair, for comparison. Off at first: two videos are twice the work.
+function startOriginal() {
+  $("live-original").hidden = false;
+  $("live-original-placeholder").hidden = true;
+  $("btn-live-original").textContent = "Stop this side";
+  original = attachLive($("live-original"), `${API}/original/index.m3u8`);
+  originalPicture = watchPicture($("live-original"));
+  alignOriginal(ALIGN_TRIES);
+}
+
+/** Put both sides on the same picture once. After that the unrepaired side is on its own. */
+function alignOriginal(tries) {
+  alignTimer = setTimeout(() => {
+    const [left, right] = [original?.playingAt() ?? null, repaired?.playingAt() ?? null];
+    const video = $("live-original");
+    if (left !== null && right !== null && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+      const off = right - left;
+      if (Math.abs(off) < ALIGNED_MS) return;
+      video.currentTime += off / 1000;
+    }
+    if (tries > 1) alignOriginal(tries - 1);
+  }, ALIGN_MS);
+}
+
+function stopOriginal() {
+  clearTimeout(alignTimer);
+  original?.stop();
+  originalPicture?.stop();
+  original = originalPicture = null;
+  $("live-original").hidden = true;
+  $("live-original-placeholder").hidden = false;
+  $("btn-live-original").textContent = "Play without repair";
+  $("btn-live-original").disabled = !repaired;
 }
 
 function setFacts(s) {
@@ -120,8 +167,8 @@ function render(s) {
   setFacts(s);
   setEvents(s.events ?? []);
   drawClock();
-  if (running && !detach && s.live_segments >= FIRST_SEGMENTS) startPlayer();
-  if (!running && detach) stopPlayer();
+  if (running && !repaired && s.live_segments >= FIRST_SEGMENTS) startPlayer();
+  if (!running && repaired) stopPlayer();
 }
 
 // The graph: how far each video clock is from real time, before and after repair.
@@ -224,6 +271,7 @@ async function poll() {
     const resp = await fetch(`${API}/status.json`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     render(await resp.json());
+    if (repaired) scope.load();
   } catch {
     $("live-state").textContent = "Not available";
     $("live-state").dataset.kind = "fault";
@@ -235,6 +283,12 @@ async function poll() {
 export function initLive(hooks) {
   showToast = hooks.showToast;
   openBytes = hooks.openBytes;
+  scope = createLiveScope({
+    traceUrl: `${API}/scope.json`,
+    playingAt: () => repaired?.playingAt() ?? null,
+    originalFrozenSec: () => originalPicture?.frozenSec() ?? 0,
+  });
+  $("btn-live-original").addEventListener("click", () => (original ? stopOriginal() : startOriginal()));
   $("live-form").addEventListener("submit", (e) => {
     e.preventDefault();
     startLive($("live-url").value.trim());

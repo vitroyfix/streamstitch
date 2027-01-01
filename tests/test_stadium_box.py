@@ -249,6 +249,7 @@ class StadiumBoxTest(unittest.TestCase):
         run.wait(lambda s: s["live_segments"] >= 5, 10)
         self.assertIn(b"#EXT-X-DISCONTINUITY\n", run.get("/live/index.m3u8"))
         self.assert_clean(run.output())
+        self.check_outage_on_scope(run)
 
         clip = run.get("/replay.ts?seconds=4")
         frames = ts_clip.video_frames(clip, ts_clip.read_layout(clip).video_pid)
@@ -262,6 +263,15 @@ class StadiumBoxTest(unittest.TestCase):
                 run.get(f"/replay.mp4?{bad}")
             self.assertEqual(caught.exception.code, 400)
             caught.exception.close()
+
+    def check_outage_on_scope(self, run: Running) -> None:
+        segments = json.loads(run.get("/scope.json"))["segments"]
+        cards = [s for s in segments if s["slate"]]
+        self.assertTrue(cards)
+        self.assertTrue(all(s["after"] and not s["before"] for s in cards), "nothing arrives while the card is shown")
+        self.assertLess(max(abs(step) for s in segments for _, _, step in s["after"]), 500, "no step is a fault")
+        listed = run.get("/original/index.m3u8").decode().count("#EXTINF")
+        self.assertEqual(listed, sum(not s["slate"] for s in segments), "the unrepaired stream has no card in it")
 
     def test_short_sound_hole_is_filled_with_silence(self) -> None:
         layout = ts_clip.read_layout(self.segments[0])

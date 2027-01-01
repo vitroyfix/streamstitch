@@ -83,8 +83,10 @@ Open the Studio's **Live Repair** tab and paste an HLS link, or open an `.m3u8` 
 
 - The Studio server runs the Stadium Box, so the stream is repaired while it plays.
 - It plays in any modern browser, including Firefox, through the bundled [hls.js](https://github.com/video-dev/hls.js) player (Apache-2.0, `web/vendor/`).
-- A graph compares the video clock as it arrives and after repair.
-- Two buttons break the stream on purpose (a 64 s time jump, a 20 s network cut) so the repair can be seen.
+- A live oscilloscope moves with the video: on the left every frame's timing as it arrives, on the right after repair. A time jump is a red spike on the left and a green "corrected" mark at the same moment on the right. Either side and each of video, audio and PCR can be switched off.
+- **Play without repair** plays the unrepaired stream on the left. After a 64 s jump its picture freezes while the right side keeps moving.
+- A second graph compares the video clock as it arrives and after repair.
+- Two buttons break the stream on purpose (a 64 s time jump, a 40 s network cut) so the repair can be seen.
 - One button opens the last 20 s, unrepaired, in the Inspector, PixelVault and Frame Stego tabs.
 
 ### Live HLS Edge Proxy
@@ -447,6 +449,7 @@ Each item is ticked only once it runs and its tests pass.
 **Stadium Box (Phase 7)**
 - [x] Bad-network recovery, signal-lost card, instant replay and crew page in Python (`box/python/stadium_box.py`, `tests/test_stadium_box.py`)
 - [x] Live Repair tab in the Studio (`web/live.js`, `web/live_api.py`, `tests/test_live_api.py`)
+- [x] Live two-sided oscilloscope (`web/live-scope.js`, `box/python/live_trace.py`, `tests/live_scope.test.mjs`)
 - [ ] Rust port
 - [ ] Direct camera input (SRT/RTMP), without an HLS source in between
 

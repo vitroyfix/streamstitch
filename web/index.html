@@ -337,19 +337,91 @@
           </div>
         </article>
 
-        <div class="deck-grid">
-          <article class="panel">
-            <div class="panel-head"><h3 class="panel-title">Playing now, repaired</h3></div>
-            <div class="video-shell">
-              <video id="live-video" muted autoplay controls playsinline hidden></video>
-              <span class="video-placeholder" id="live-placeholder">The repaired stream plays here</span>
+        <section class="deck-section" aria-label="Live stream before and after repair">
+          <div class="scope-frame">
+            <div class="panel-head">
+              <div class="scope-title-group">
+                <h3 class="panel-title">Live Oscilloscope</h3>
+                <span class="mono-pill">time between frames</span>
+              </div>
+              <div class="scope-controls">
+                <div class="channel-toggles" role="group" aria-label="Sides to show">
+                  <label class="channel-pill">
+                    <input type="checkbox" id="live-show-before" checked />
+                    <span class="dot dot-fault"></span>
+                    <span>As it arrives</span>
+                  </label>
+                  <label class="channel-pill">
+                    <input type="checkbox" id="live-show-after" checked />
+                    <span class="dot dot-ok"></span>
+                    <span>Repaired</span>
+                  </label>
+                </div>
+                <div class="channel-toggles" role="group" aria-label="Signal channels">
+                  <label class="channel-pill">
+                    <input type="checkbox" id="live-show-video" checked />
+                    <span class="dot dot-video"></span>
+                    <span>Video</span>
+                  </label>
+                  <label class="channel-pill">
+                    <input type="checkbox" id="live-show-audio" checked />
+                    <span class="dot dot-audio"></span>
+                    <span>Audio</span>
+                  </label>
+                  <label class="channel-pill">
+                    <input type="checkbox" id="live-show-pcr" checked />
+                    <span class="dot dot-pcr"></span>
+                    <span>PCR</span>
+                  </label>
+                </div>
+              </div>
             </div>
             <div class="live-actions toolbar">
               <span class="group-label">Break it on purpose</span>
               <button class="btn btn-small btn-fault" type="button" data-live-test="jump" disabled>Add a 64 s time jump</button>
-              <button class="btn btn-small btn-fault" type="button" data-live-test="cut" disabled>Cut the network for 20 s</button>
+              <button class="btn btn-small btn-fault" type="button" data-live-test="cut" disabled>Cut the network for 40 s</button>
+              <span class="live-note">It reaches the screen after the safety buffer, up to about half a minute later.</span>
             </div>
-          </article>
+          </div>
+
+          <div class="deck-grid" id="live-deck">
+            <article class="panel monitor-panel" id="live-side-before">
+              <div class="panel-head">
+                <div class="monitor-title-wrap">
+                  <span class="monitor-dot dot-fault"></span>
+                  <h3 class="panel-title">As it arrives (not repaired)</h3>
+                </div>
+                <button class="btn btn-small" id="btn-live-original" type="button" disabled>Play without repair</button>
+              </div>
+              <div class="monitor-body">
+                <div class="video-shell">
+                  <video id="live-original" muted controls playsinline hidden></video>
+                  <span class="video-placeholder" id="live-original-placeholder">Press “Play without repair” to watch what other viewers would get</span>
+                </div>
+              </div>
+              <div class="scope-live mono" id="live-read-before"></div>
+              <canvas class="live-scope" id="live-scope-before" role="img" aria-label="Time between frames as the stream arrives. Spikes are faults."></canvas>
+            </article>
+            <article class="panel monitor-panel" id="live-side-after">
+              <div class="panel-head">
+                <div class="monitor-title-wrap">
+                  <span class="monitor-dot dot-ok"></span>
+                  <h3 class="panel-title">Repaired</h3>
+                </div>
+              </div>
+              <div class="monitor-body">
+                <div class="video-shell">
+                  <video id="live-video" muted autoplay controls playsinline hidden></video>
+                  <span class="video-placeholder" id="live-placeholder">The repaired stream plays here</span>
+                </div>
+              </div>
+              <div class="scope-live mono" id="live-read-after"></div>
+              <canvas class="live-scope" id="live-scope-after" role="img" aria-label="Time between frames after repair."></canvas>
+            </article>
+          </div>
+        </section>
+
+        <div class="deck-grid">
           <article class="panel">
             <div class="panel-head"><h3 class="panel-title">Instant replay</h3><span class="live-note" id="live-replay-note" role="status"></span></div>
             <div class="video-shell">
@@ -363,19 +435,18 @@
               <a class="btn btn-small" id="live-replay-save" download="replay.mp4" hidden>Save</a>
             </div>
           </article>
-        </div>
-
-        <article class="panel">
-          <div class="panel-head">
-            <div class="scope-title-group">
-              <h3 class="panel-title">Video clock</h3>
-              <span class="live-key" data-side="before">As it arrives</span>
-              <span class="live-key" data-side="after">After repair</span>
+          <article class="panel">
+            <div class="panel-head">
+              <div class="scope-title-group">
+                <h3 class="panel-title">Video clock</h3>
+                <span class="live-key" data-side="before">As it arrives</span>
+                <span class="live-key" data-side="after">After repair</span>
+              </div>
+              <button class="btn btn-small btn-ok" id="btn-live-capture" type="button" disabled>Open the last 20 s in the other tools</button>
             </div>
-            <button class="btn btn-small btn-ok" id="btn-live-capture" type="button" disabled>Open the last 20 s in the other tools</button>
-          </div>
-          <canvas class="live-clock" id="live-clock" role="img" aria-label="Video clock error before and after repair"></canvas>
-        </article>
+            <canvas class="live-clock" id="live-clock" role="img" aria-label="Video clock error before and after repair"></canvas>
+          </article>
+        </div>
 
         <div class="deck-grid">
           <article class="panel">

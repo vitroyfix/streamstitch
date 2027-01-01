@@ -71,7 +71,7 @@ class LiveApiTest(unittest.TestCase):
 
     def test_studio_pages_can_load_the_player(self) -> None:
         self.assertIn(b"Live Repair", self.get("/"))
-        for path in ("/live.js", "/live-player.js", "/vendor/hls.light.min.js"):
+        for path in ("/live.js", "/live-player.js", "/live-scope.js", "/vendor/hls.light.min.js"):
             self.assertGreater(len(self.get(path)), 500)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs ffmpeg")
@@ -94,6 +94,38 @@ class LiveApiTest(unittest.TestCase):
         self.assertTrue(any("+64.0 s" in e["text"] for e in status["events"]))
         self.assertGreater(box_tests.largest_video_gap(self.get("/live-api/original.ts?seconds=8")), 63)
         self.assertLess(box_tests.largest_video_gap(self.get("/live-api/replay.ts?seconds=8")), 0.5)
+        self.check_scope()
+        self.check_unrepaired_stream()
+
+    def check_scope(self) -> None:
+        """The oscilloscope shows the jump on arrival, and none after repair."""
+        scope = json.loads(self.get("/live-api/scope.json"))
+        before = [e for seg in scope["segments"] for e in seg["before"]]
+        after = [e for seg in scope["segments"] for e in seg["after"]]
+        spikes = [e for e in before if e[3]]
+        self.assertEqual({e[1] for e in spikes}, {0, 1, 2})  # video, audio and PCR, once each
+        self.assertEqual(len(spikes), 3)
+        for _, _, step, correction in spikes:
+            self.assertAlmostEqual(step, 64_000, delta=200)
+            self.assertAlmostEqual(correction, -64_000, delta=200)
+        self.assertLess(max(abs(step) for _, _, step in after), 200)
+        pictures = [at for at, kind, _ in after if kind == 0]
+        self.assertEqual(pictures, sorted(pictures))
+        self.assertAlmostEqual(pictures[-1] - pictures[0], len(pictures) / box_tests.FPS, delta=0.2)
+        last = scope["segments"][-1]["seq"]
+        newer = json.loads(self.get(f"/live-api/scope.json?after={last}"))["segments"]
+        self.assertTrue(all(seg["seq"] > last for seg in newer))
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self.get("/live-api/scope.json?after=x")
+        refused.exception.close()
+
+    def check_unrepaired_stream(self) -> None:
+        lines = self.get("/live-api/original/index.m3u8").decode().splitlines()
+        self.assertIn("#EXT-X-MEDIA-SEQUENCE:0", lines)
+        self.assertTrue(any(line.startswith("#EXT-X-PROGRAM-DATE-TIME:") for line in lines))
+        names = [line for line in lines if line.startswith("seg_")]
+        data = b"".join(self.get(f"/live-api/original/{name}") for name in names)
+        self.assertGreater(box_tests.largest_video_gap(data), 63)
 
 
 if __name__ == "__main__":

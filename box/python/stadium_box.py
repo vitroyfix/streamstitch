@@ -23,11 +23,14 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Deque, Optional, Sequence
 
 import slate as slate_maker
+from live_trace import LiveTrace
 from ts_clip import (
+    PACKET,
     TICKS_PER_SEC,
     ContinuityJoiner,
     Layout,
@@ -39,6 +42,7 @@ from ts_clip import (
     read_layout,
     silent_block,
     tsfix,
+    video_frames,
 )
 
 BOX_DIR = Path(__file__).resolve().parents[1]
@@ -73,10 +77,10 @@ STALE_SEGMENTS = 10  # further back than this is a restart, not an old copy
 STALE_PATIENCE = 4.0  # target durations before an old playlist counts as a restart
 REPLAY_ENCODERS = 2
 MAX_EVENTS = 60
-ORIGINAL_KEEP_S = 30.0  # unrepaired video kept for the inspector
+ORIGINAL_KEEP_S = 60.0  # unrepaired video and timing steps kept for the Studio
 CLOCK_POINTS = 60  # segments on the live clock graph
 TEST_JUMP_S = 64
-TEST_CUT_S = 20
+TEST_CUT_S = 40  # longer than the Studio's safety buffer, so the card shows
 SOUND_CODECS = ("mp4a", "ac-3", "ec-3", "opus", "flac")
 
 
@@ -308,6 +312,11 @@ class Published:
     discontinuity: bool
     original: bytes = b""
     clock: tuple[Optional[float], Optional[float]] = (None, None)  # error before and after repair, seconds
+    start: float = 0.0  # seconds since the box went on air
+    trace: Optional[dict[str, list]] = None  # timing steps, see live_trace.py
+    live_seq: int = 0  # position in the unrepaired stream
+    live_joined: bool = False  # the unrepaired stream is not continuous here either
+    live_joins: int = 0  # how many such places came before this one
 
 
 @dataclass
@@ -343,6 +352,15 @@ class _Shared:
     dropped_discontinuities: int = 0
 
 
+def _newest(items: list[Published]) -> list[Published]:
+    """The end of the stream that a live playlist should list."""
+    size, seconds = 0, 0.0
+    while size < len(items) and (size < LIVE_WINDOW or seconds < LIVE_WINDOW_S):
+        size += 1
+        seconds += items[-size].duration
+    return items[len(items) - size :]
+
+
 class StadiumBox:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -364,6 +382,9 @@ class StadiumBox:
         self._next_seq = 0
         self._was_slate = False
         self._elapsed = 0.0
+        self._epoch = 0.0  # wall clock when the box went on air
+        self._tracer = LiveTrace()
+        self._live_joins = 0
         self._clock_start: Optional[tuple[int, int]] = None
         self._test_jump_due = False
         self._test_shift = 0
@@ -643,7 +664,9 @@ class StadiumBox:
         return self._emit(body, float(max(1, math.ceil(wanted))), slate=True, spliced=True)
 
     def _emit(self, raw: bytes, duration: float, *, slate: bool, spliced: bool) -> float:
+        live_joined = spliced and not slate and self.shared.counters.live_segments > 0
         spliced = spliced or slate != self._was_slate
+        self._epoch = self._epoch or time.time()
         if not slate:
             raw = self._add_test_jump(raw)
         stats = self._fixer.stats
@@ -657,6 +680,7 @@ class StadiumBox:
         body = self._joiner.join(fixed, spliced)
         if self._filler:
             body = self._filler.fill(body)
+        trace = self._tracer.add(raw, fixed, body, slate, self._elapsed)
         with self.shared.lock:
             back = self._was_slate and not slate
             self._was_slate = slate
@@ -671,8 +695,14 @@ class StadiumBox:
                     spliced and self._next_seq > 0,
                     b"" if slate else raw,
                     self._clock_error(raw, body, slate),
+                    self._elapsed,
+                    trace,
+                    sh.counters.live_segments,
+                    live_joined,
+                    self._live_joins,
                 )
             )
+            self._live_joins += live_joined
             self._elapsed += duration
             self._next_seq += 1
             sh.state = "holding" if slate else "on_air"
@@ -692,10 +722,17 @@ class StadiumBox:
             faults.append({"kind": "jump", "at_packet": 0, "delta_ticks": self._test_shift})
         if self._test_jump_due:
             self._test_jump_due = False
-            middle = len(raw) // 188 // 2
-            faults.append({"kind": "jump", "at_packet": middle, "delta_ticks": TEST_JUMP_S * TICKS_PER_SEC})
+            at = self._picture_near_middle(raw)
+            faults.append({"kind": "jump", "at_packet": at, "delta_ticks": TEST_JUMP_S * TICKS_PER_SEC})
             self._test_shift += TEST_JUMP_S * TICKS_PER_SEC
         return chaos.inject_faults(raw, faults) if faults else raw
+
+    def _picture_near_middle(self, raw: bytes) -> int:
+        """Packet where a picture starts; a real encoder's clock also jumps between pictures."""
+        middle = len(raw) // 2
+        pid = self.layout.video_pid if self.layout else None
+        starts = [f.offset for f in video_frames(raw, pid)] if pid is not None else []
+        return min(starts, key=lambda offset: abs(offset - middle), default=middle) // PACKET
 
     def _clock_error(self, raw: bytes, body: bytes, slate: bool) -> tuple[Optional[float], Optional[float]]:
         """How far the video clock is from real time, before and after repair."""
@@ -731,9 +768,9 @@ class StadiumBox:
         kept = 0.0
         for item in reversed(ring):
             if kept >= ORIGINAL_KEEP_S:
-                if not item.original:
+                if item.trace is None:
                     break
-                item.original = b""
+                item.original, item.trace = b"", None
             kept += item.duration
         seconds = sum(p.duration for p in ring)
         size = sum(len(p.body) for p in ring)
@@ -757,28 +794,56 @@ class StadiumBox:
             ring = list(self.shared.ring)
             ended = self.shared.state == "ended"
             disc_seq = self.shared.dropped_discontinuities
-        if not ring:
-            return None
-        size, seconds = 0, 0.0
-        while size < len(ring) and (size < LIVE_WINDOW or seconds < LIVE_WINDOW_S):
-            size += 1
-            seconds += ring[-size].duration
-        window = ring[-size:]
-        disc_seq += sum(p.discontinuity for p in ring[: -len(window)])
+        window = _newest(ring)
+        disc_seq += sum(p.discontinuity for p in ring[: len(ring) - len(window)])
+        entries = [(p, f"seg_{p.seq}.ts", p.discontinuity) for p in window]
+        return self._playlist_text(entries, window[0].seq, disc_seq, ended, ring) if window else None
+
+    def original_playlist(self) -> Optional[str]:
+        """The stream as it arrived, without repair, for a side-by-side look."""
+        with self.shared.lock:
+            ring = list(self.shared.ring)
+            ended = self.shared.state == "ended"
+        window = _newest([p for p in ring if p.original])
+        entries = [(p, f"seg_{p.live_seq}.ts", p.live_joined) for p in window]
+        return self._playlist_text(entries, window[0].live_seq, window[0].live_joins, ended, ring) if window else None
+
+    def _playlist_text(
+        self, entries: list[tuple[Published, str, bool]], first: int, disc_seq: int, ended: bool, ring: list[Published]
+    ) -> str:
+        longest = max(p.duration for p in ring)
         lines = [
             "#EXTM3U",
             "#EXT-X-VERSION:3",
-            f"#EXT-X-TARGETDURATION:{max(1, max(math.floor(p.duration + 0.5) for p in ring))}",
-            f"#EXT-X-MEDIA-SEQUENCE:{window[0].seq}",
+            f"#EXT-X-TARGETDURATION:{max(1, math.floor(longest + 0.5))}",
+            f"#EXT-X-MEDIA-SEQUENCE:{first}",
             f"#EXT-X-DISCONTINUITY-SEQUENCE:{disc_seq}",
         ]
-        for p in window:
-            if p.discontinuity:
+        for p, name, joined in entries:
+            if joined:
                 lines.append("#EXT-X-DISCONTINUITY")
-            lines += [f"#EXTINF:{p.duration:.3f},", f"seg_{p.seq}.ts"]
+            when = datetime.fromtimestamp(self._epoch + p.start, timezone.utc)
+            stamp = when.strftime("%Y-%m-%dT%H:%M:%S.") + f"{when.microsecond // 1000:03d}Z"
+            lines += [f"#EXT-X-PROGRAM-DATE-TIME:{stamp}", f"#EXTINF:{p.duration:.3f},", name]
         if ended:
             lines.append("#EXT-X-ENDLIST")
         return "\n".join(lines) + "\n"
+
+    def original_segment(self, live_seq: int) -> Optional[bytes]:
+        with self.shared.lock:
+            return next((p.original for p in self.shared.ring if p.original and p.live_seq == live_seq), None)
+
+    def scope(self, after: int) -> dict[str, Any]:
+        """Timing steps of the segments published after number `after`."""
+        with self.shared.lock:
+            fresh = [p for p in self.shared.ring if p.seq > after and p.trace is not None]
+        return {
+            "epoch": self._epoch,
+            "segments": [
+                {"seq": p.seq, "start": p.start, "duration": p.duration, "slate": p.slate, **(p.trace or {})}
+                for p in fresh
+            ],
+        }
 
     def segment(self, seq: int) -> Optional[bytes]:
         with self.shared.lock:
@@ -877,18 +942,29 @@ def respond(box: StadiumBox, target: str) -> Reply:
     path = parts.path
     if path == "/status.json":
         return Reply(200, json.dumps(box.status()).encode(), "application/json")
-    if path == "/live/index.m3u8":
-        playlist = box.playlist()
+    if path == "/scope.json":
+        return _scope_reply(box, urllib.parse.parse_qs(parts.query))
+    if path in ("/live/index.m3u8", "/original/index.m3u8"):
+        playlist = box.playlist() if path.startswith("/live/") else box.original_playlist()
         if playlist is None:
             return Reply.text(503, "not on air yet", ("Retry-After", "1"))
         return Reply(200, playlist.encode(), "application/vnd.apple.mpegurl")
-    if path.startswith("/live/seg_") and path.endswith(".ts"):
-        number = path[len("/live/seg_") : -3]
-        body = box.segment(int(number)) if number.isascii() and number.isdigit() and len(number) < 12 else None
-        return Reply.text(404, "not in the buffer") if body is None else Reply(200, body, "video/mp2t")
+    for folder, find in (("/live/seg_", box.segment), ("/original/seg_", box.original_segment)):
+        if path.startswith(folder) and path.endswith(".ts"):
+            number = path[len(folder) : -3]
+            body = find(int(number)) if number.isascii() and number.isdigit() and len(number) < 12 else None
+            return Reply.text(404, "not in the buffer") if body is None else Reply(200, body, "video/mp2t")
     if path in ("/replay.mp4", "/replay.ts", "/original.ts"):
         return _clip_reply(box, path, urllib.parse.parse_qs(parts.query))
     return Reply.text(404, "not found")
+
+
+def _scope_reply(box: StadiumBox, query: dict[str, list[str]]) -> Reply:
+    try:
+        after = int(query.get("after", ["-1"])[0])
+    except ValueError:
+        return Reply.text(400, "after must be a whole number")
+    return Reply(200, json.dumps(box.scope(after), separators=(",", ":")).encode(), "application/json")
 
 
 def _clip_reply(box: StadiumBox, path: str, query: dict[str, list[str]]) -> Reply:

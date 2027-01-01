@@ -202,3 +202,29 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Cause:** The page relied on the browser's own HLS player. Firefox has none, and only Chromium had been tested.
 
 **Fix:** Both the crew page and the Studio play through the bundled hls.js, and fall back to the browser's own player where hls.js cannot run.
+
+### Live oscilloscope: one jump looked like two
+
+**Symptom:** On one real channel a single 64 s jump drew two red marks about 2 s apart.
+
+**Cause:** That channel sends its sound about 2 s apart from the matching picture. A jump happens at one place in the file, so it lands on different moments of the sound and of the picture. Marks were grouped only when they were within 1.5 s.
+
+**Fix:** Steps with the same correction on different tracks, up to 5 s apart, are one jump, and the mark sits on the video. Two jumps on the same track always stay two.
+
+### Live oscilloscope: a slow computer looked like a broken stream
+
+**Symptom:** The unrepaired side said "frozen" during normal play when the computer was overloaded.
+
+**Cause:** The text only measured how long the picture had stood still.
+
+**Fix:** A freeze is reported only when it starts close to a jump or an outage.
+
+**Note:** Firefox keeps reporting a picture that stays on screen as new, so the check compares picture times and does not count reports.
+
+### Live tab: the picture stopped although the stream was healthy
+
+**Symptom:** In one Firefox run on a busy computer both live videos stopped at the same moment and stayed stopped, while new pieces kept arriving.
+
+**Cause:** Not proven. The published pieces were continuous and decoded cleanly. A second run showed the browser's decoder falling behind with 5.7 s of video still loaded, and did not stop for good.
+
+**Fix:** The repaired player starts itself again when it has stood still for 10 s (`rescue` in `web/live-player.js`). The unrepaired side does not, so that it shows what an ordinary player does.

@@ -101,7 +101,7 @@ function showStatus(s) {
 function startLive() {
   liveStarted = true;
   $("live-url").textContent = new URL("/live/index.m3u8", location.href).href;
-  attachLive($("live"), "/live/index.m3u8");
+  attachLive($("live"), "/live/index.m3u8", { rescue: true });
 }
 
 async function poll() {

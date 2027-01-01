@@ -26,6 +26,7 @@ test:
 	fi
 	python3 -m unittest discover -s tests -v
 	npm test --prefix packages/stream-utils
+	node --test tests/live_scope.test.mjs
 	@if grep -q '^\[workspace\]' Cargo.toml 2>/dev/null; then \
 		cargo test --workspace; \
 	else \
