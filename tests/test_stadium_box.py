@@ -317,7 +317,11 @@ class PlaylistTest(unittest.TestCase):
         got = stadium_box.parse_media(text, "https://example.com/live/i.m3u8")
         self.assertEqual([(s.seq, s.duration, s.discontinuity) for s in got.segments], [(7, 4, False), (8, 3.5, True)])
         self.assertEqual(got.segments[1].uri, "https://example.com/live/b.ts")
-        self.assertFalse(got.ended or got.encrypted)
+        self.assertFalse(got.ended or got.unsupported)
+        for tag in ('#EXT-X-KEY:METHOD=AES-128,URI="k"', '#EXT-X-MAP:URI="i.mp4"', "#EXT-X-BYTERANGE:9@0"):
+            self.assertTrue(stadium_box.parse_media(f"#EXTM3U\n{tag}\n#EXTINF:4,\na.ts\n", "https://example.com/").unsupported)
+        self.assertTrue(stadium_box.has_separate_audio('#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="a.m3u8"'))
+        self.assertFalse(stadium_box.has_separate_audio('#EXT-X-MEDIA:TYPE=SUBTITLES,URI="s.m3u8"'))
         with self.assertRaises(ValueError):
             stadium_box.parse_media("<html>login</html>", "https://example.com/")
 
@@ -329,6 +333,42 @@ class PlaylistTest(unittest.TestCase):
         for speed, want in ((20e6, 6_000_000), (3e6, 1_000_000), (1e5, 1_000_000)):
             box.net.bits_per_sec = speed
             self.assertEqual(box._choose_variant(variants, variants[1]).bandwidth, want)
+
+    def test_quality_does_not_flip_back_and_forth(self) -> None:
+        low, high = stadium_box.Variant(4_000_000, "lo"), stadium_box.Variant(6_200_000, "hi")
+        box = stadium_box.StadiumBox(stadium_box.Settings("https://example.com/m.m3u8"))
+        current, changes = high, 0
+        for speed in (9e6, 8e6, 7e6, 20e6, 7.5e6, 5e6, 20e6, 5e6, 20e6):
+            box.net.bits_per_sec = speed
+            chosen = box._choose_variant([low, high], current)
+            changes += chosen != current
+            current = chosen
+        self.assertEqual((changes, current), (1, low))
+        box.shared.queue.append(stadium_box.Ready(box.settings.delay, b"", False))
+        box.net.bits_per_sec = 5e6
+        self.assertEqual(box._choose_variant([low, high], high), high, "a full buffer rides out a dip")
+        box.net.bits_per_sec = 1e6
+        self.assertEqual(box._choose_variant([low, high], high), low, "but not a collapse")
+        box.net.bits_per_sec = 20e6
+        box._step_up_after = 0.0  # the wait is over
+        self.assertEqual(box._choose_variant([low, high], current), high)
+
+    def test_sound_only_quality_is_never_chosen(self) -> None:
+        sound = '#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.2"\nsound.m3u8\n'
+        video = '#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS="mp4a.40.2, avc1.4d401e"\nvideo.m3u8\n'
+        got = stadium_box.parse_master("#EXTM3U\n" + sound + video, "https://example.com/m.m3u8")
+        self.assertEqual([v.bandwidth for v in got], [900_000])
+        self.assertEqual(len(stadium_box.parse_master("#EXTM3U\n" + sound, "https://example.com/m.m3u8")), 1)
+
+    def test_old_playlist_is_not_a_restart(self) -> None:
+        box = stadium_box.StadiumBox(stadium_box.Settings("https://example.com/m.m3u8"))
+        self.assertFalse(box._has_restarted(last=96, next_seq=100))
+        self.assertFalse(box._has_restarted(last=99, next_seq=100))
+        self.assertIsNone(box._behind_since)
+        self.assertTrue(box._has_restarted(last=3, next_seq=100))
+        self.assertFalse(box._has_restarted(last=96, next_seq=100))
+        box._behind_since -= stadium_box.STALE_PATIENCE * box._target + 1
+        self.assertTrue(box._has_restarted(last=96, next_seq=100), "it stayed behind")
 
     def test_playlist_leaves_room_to_catch_up(self) -> None:
         box = stadium_box.StadiumBox(stadium_box.Settings("https://example.com/i.m3u8"))

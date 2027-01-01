@@ -170,3 +170,35 @@ Fix: compute one shared width/height from the largest segment payload (`shared_f
 **Fix:** The playlist lists 30 s. `SilenceFiller` closes holes in AAC sound of up to 2 s with silent blocks and leaves healthy sound byte-identical. The crew page restarts its preview if it is stuck at a hole.
 
 **Lesson:** The first version of the filler wrote PTS marker bits `0` instead of `2`. ffmpeg accepted it and every browser player failed. ffmpeg decoding cleanly does not prove that a stream is valid.
+
+### Stadium box: quality flipped back and forth
+
+**Symptom:** On a real live channel the quality changed 7 times in about 4 minutes, although the network was always fast enough.
+
+**Cause:** One limit, 0.7 of the measured speed, decided both steps. The speed kept crossing it.
+
+**Fix:** Stepping up still needs that spare room, but stepping down happens only when the stream needs more than 0.95 of the speed. A buffer that is at least three quarters full rides out a dip, unless the speed falls below half of what the stream needs. After a step down the box waits 30 s before it steps up.
+
+### Stadium box: an old playlist looked like a restart
+
+**Symptom:** On a real live channel the box reported that the feed had restarted and jumped back a few segments.
+
+**Cause:** Large channels answer from many servers. One returned a playlist a few segments old, and any step back counted as a restart.
+
+**Fix:** A step back counts as a restart only when it is more than 10 segments, or lasts longer than 4 target durations.
+
+### Stadium box: the picture vanished on a slow network
+
+**Symptom:** On one source the output had no video for 24 s, although segments kept arriving.
+
+**Cause:** The source's lowest quality was sound only, and the box treated it like any other quality.
+
+**Fix:** Sound-only choices are ignored when the source also offers video.
+
+### Stadium box: no live picture in Firefox
+
+**Symptom:** The crew page showed a note instead of the live video.
+
+**Cause:** The page relied on the browser's own HLS player. Firefox has none, and only Chromium had been tested.
+
+**Fix:** Both the crew page and the Studio play through the bundled hls.js, and fall back to the browser's own player where hls.js cannot run.

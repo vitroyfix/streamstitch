@@ -24,12 +24,11 @@ NAL_SLICE = 1
 NAL_IDR = 5
 
 
-def load_tsfix():
-    """Load the shared repair engine from repair/python (it is not a package)."""
-    name = "streamstitch_tsfix_box"
+def load_tool(name: str, *parts: str):
+    """Load a sibling tool by path (the tool folders are not packages)."""
     if name in sys.modules:
         return sys.modules[name]
-    path = Path(__file__).resolve().parents[2] / "repair" / "python" / "tsfix.py"
+    path = Path(__file__).resolve().parents[2].joinpath(*parts)
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
@@ -39,7 +38,8 @@ def load_tsfix():
     return mod
 
 
-tsfix = load_tsfix()
+tsfix = load_tool("streamstitch_tsfix_box", "repair", "python", "tsfix.py")
+chaos = load_tool("streamstitch_chaos_box", "chaos", "python", "inject_fault.py")
 
 
 @dataclass(frozen=True)
@@ -320,6 +320,16 @@ def video_frames(data: bytes, video_pid: int) -> list[Frame]:
             ticks += tsfix._signed_delta(starts[i - 1][1], stamp)
         frames.append(Frame(offset, ticks, decided[i] == NAL_IDR))
     return frames
+
+
+def first_video_ticks(data: bytes, video_pid: int) -> Optional[int]:
+    """Decode time stamped on the first video frame."""
+    for base in packets(data):
+        if _pid(data, base) == video_pid and _starts_unit(data, base):
+            times = tsfix._parse_pes_timestamps(data, _payload(data, base), base + PACKET)
+            if times:
+                return times[4]
+    return None
 
 
 def _psi_packets(data: bytes, layout: Layout) -> bytes:

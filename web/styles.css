@@ -1474,3 +1474,129 @@ th.num {
     transition: none !important;
   }
 }
+
+/* --------------------------------------------------------------------------
+   Live Repair
+   -------------------------------------------------------------------------- */
+
+.command-bar[hidden] {
+  display: none;
+}
+
+.live-state {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.live-state[data-kind="ok"] {
+  color: var(--ok-ink);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
+
+.live-state[data-kind="warn"] {
+  color: var(--warn-ink);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
+}
+
+.live-state[data-kind="fault"] {
+  color: var(--fault-ink);
+  background: var(--fault-soft);
+  border-color: var(--fault-border);
+}
+
+.live-note {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.live-actions {
+  padding: 12px 16px;
+}
+
+.live-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.live-key::before {
+  content: "";
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--fault);
+}
+
+.live-key[data-side="after"]::before {
+  background: var(--ok);
+}
+
+.live-clock {
+  display: block;
+  width: 100%;
+  height: 150px;
+  background: var(--scope-bg);
+}
+
+.live-facts {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px 16px;
+  margin: 0;
+  padding: 14px 16px;
+  font-size: 13px;
+}
+
+.live-facts dt {
+  color: var(--muted);
+}
+
+.live-facts dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-events {
+  margin: 0;
+  padding: 6px 16px 12px;
+  list-style: none;
+  max-height: 220px;
+  overflow: auto;
+  font-size: 13px;
+}
+
+.live-events li {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.live-events li[data-kind="repair"] {
+  color: var(--ok-ink);
+}
+
+.live-events li[data-kind="outage"],
+.live-events li[data-kind="error"] {
+  color: var(--fault-ink);
+}
+
+.live-events time {
+  margin-right: 10px;
+  color: var(--muted);
+}
+
+#panel-live .panel-title {
+  margin: 0;
+}
+
+#panel-live .deck-grid > * {
+  align-self: start;
+}

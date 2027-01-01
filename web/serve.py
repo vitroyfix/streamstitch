@@ -6,6 +6,7 @@ Serves:
   /wasm/<file>      -> target/wasm32-unknown-unknown/release/<file>
   /fixtures/<file>  -> fixtures/out/<file>
   /assets/<file>    -> assets/<file>
+  /live-api/...     -> live repair (web/live_api.py)
 
 Strictly confines all resolved paths inside their intended root directories.
 """
@@ -19,6 +20,10 @@ import sys
 import urllib.parse
 from pathlib import Path
 from typing import Optional, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import live_api  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = (ROOT / "web").resolve()
@@ -58,8 +63,24 @@ def resolve_safe_path(request_path: str) -> Optional[Path]:
     return candidate
 
 
+LIVE = live_api.LiveApi()
+
+
 class StudioHandler(http.server.SimpleHTTPRequestHandler):
+    def do_POST(self) -> None:
+        if self.path.startswith(live_api.PREFIX + "/"):
+            LIVE.post(self)
+        else:
+            self.send_error(405, "Method Not Allowed")
+
+    def log_request(self, code="-", size="-") -> None:
+        if not self.path.startswith(live_api.PREFIX + "/"):  # the Live tab asks every second
+            super().log_request(code, size)
+
     def do_GET(self) -> None:
+        if self.path.startswith(live_api.PREFIX + "/"):
+            LIVE.get(self)
+            return
         if resolve_safe_path(self.path) is None:
             self.send_error(403, "Forbidden")
             return
@@ -107,6 +128,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         print("\nStopping server.")
     finally:
+        LIVE.stop()
         server.server_close()
     return 0
 

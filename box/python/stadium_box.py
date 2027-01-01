@@ -27,9 +27,27 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Optional, Sequence
 
 import slate as slate_maker
-from ts_clip import ContinuityJoiner, Layout, SilenceFiller, cut_clip, looks_like_ts, read_layout, silent_block, tsfix
+from ts_clip import (
+    TICKS_PER_SEC,
+    ContinuityJoiner,
+    Layout,
+    SilenceFiller,
+    chaos,
+    cut_clip,
+    first_video_ticks,
+    looks_like_ts,
+    read_layout,
+    silent_block,
+    tsfix,
+)
 
-WEB_PAGE = Path(__file__).resolve().parents[1] / "web" / "index.html"
+BOX_DIR = Path(__file__).resolve().parents[1]
+STUDIO_DIR = BOX_DIR.parent / "web"
+PAGE_FILES = {
+    "/": (BOX_DIR / "web" / "index.html", "text/html; charset=utf-8"),
+    "/live-player.js": (STUDIO_DIR / "live-player.js", "text/javascript"),
+    "/vendor/hls.light.min.js": (STUDIO_DIR / "vendor" / "hls.light.min.js", "text/javascript"),
+}
 READ_CHUNK = 32 * 1024
 SOCKET_TIMEOUT_S = 4.0
 BACKOFF_FIRST_S = 0.25
@@ -42,10 +60,24 @@ SEGMENT_PATIENCE = 3.0  # target durations to spend on one segment before lookin
 # The output playlist lists at least this much, so a viewer who falls behind can catch up.
 LIVE_WINDOW = 6  # segments
 LIVE_WINDOW_S = 30.0
-VARIANT_HEADROOM = 0.7  # use at most this share of the measured network speed
+# Step up only with room to spare, step down only when the network really falls
+# short, and wait after a step down. Otherwise the quality flips back and forth.
+STEP_UP_SHARE = 0.7  # of the measured network speed
+STEP_DOWN_SHARE = 0.95
+FAR_TOO_SLOW_SHARE = 0.5  # step down even with a healthy buffer
+HEALTHY_BUFFER_SHARE = 0.75  # of the delay; enough to ride out one slow download
+STEP_UP_WAIT_S = 30.0
 SPEED_SMOOTHING = 0.4
+# Big channels use many servers, and one may hand out a slightly old playlist.
+STALE_SEGMENTS = 10  # further back than this is a restart, not an old copy
+STALE_PATIENCE = 4.0  # target durations before an old playlist counts as a restart
 REPLAY_ENCODERS = 2
 MAX_EVENTS = 60
+ORIGINAL_KEEP_S = 30.0  # unrepaired video kept for the inspector
+CLOCK_POINTS = 60  # segments on the live clock graph
+TEST_JUMP_S = 64
+TEST_CUT_S = 20
+SOUND_CODECS = ("mp4a", "ac-3", "ec-3", "opus", "flac")
 
 
 class SegmentGone(Exception):
@@ -74,35 +106,53 @@ class MediaPlaylist:
     target: float
     segments: list[SourceSegment]
     ended: bool
-    encrypted: bool
+    unsupported: Optional[str]  # why the box cannot carry this stream
 
 
 @dataclass(frozen=True)
 class Variant:
     bandwidth: int
     uri: str
+    has_video: bool = True
+
+
+def _only_sound(line: str) -> bool:
+    """True when CODECS lists nothing but sound formats."""
+    _, found, rest = line.partition('CODECS="')
+    codecs = rest.split('"', 1)[0].split(",")
+    return bool(found) and all(c.strip().lower().startswith(SOUND_CODECS) for c in codecs)
 
 
 def parse_master(text: str, base: str) -> list[Variant]:
     """Variants sorted from lowest to highest bandwidth; empty for a media playlist."""
     variants = []
     bandwidth: Optional[int] = None
+    has_video = True
     for line in (raw.strip() for raw in text.splitlines()):
         if line.startswith("#EXT-X-STREAM-INF:"):
             fields = line.split(":", 1)[1].split(",")
             value = next((f.split("=", 1)[1] for f in fields if f.strip().startswith("BANDWIDTH=")), "0")
             bandwidth = int(value) if value.isdigit() else 0
+            has_video = "RESOLUTION=" in line or not _only_sound(line)
         elif line and not line.startswith("#") and bandwidth is not None:
-            variants.append(Variant(bandwidth, urllib.parse.urljoin(base, line)))
+            variants.append(Variant(bandwidth, urllib.parse.urljoin(base, line), has_video))
             bandwidth = None
-    return sorted(variants, key=lambda v: v.bandwidth)
+    # Many sources list a sound-only choice for slow phones. Never trade the picture away.
+    with_video = [v for v in variants if v.has_video]
+    return sorted(with_video or variants, key=lambda v: v.bandwidth)
+
+
+def has_separate_audio(text: str) -> bool:
+    lines = (line for line in text.splitlines() if line.startswith("#EXT-X-MEDIA:"))
+    return any("TYPE=AUDIO" in line and "URI=" in line for line in lines)
 
 
 def parse_media(text: str, base: str) -> MediaPlaylist:
     if not text.lstrip().startswith("#EXTM3U"):
         raise ValueError("not an HLS playlist")
     seq, target, duration = 0, 0.0, 0.0
-    ended = encrypted = discontinuity = False
+    ended = discontinuity = False
+    unsupported: Optional[str] = None
     segments: list[SourceSegment] = []
     for line in (raw.strip() for raw in text.splitlines()):
         if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
@@ -114,7 +164,11 @@ def parse_media(text: str, base: str) -> MediaPlaylist:
         elif line == "#EXT-X-DISCONTINUITY":
             discontinuity = True
         elif line.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in line:
-            encrypted = True
+            unsupported = "the stream is encrypted"
+        elif line.startswith("#EXT-X-MAP:"):
+            unsupported = "the stream uses MP4 pieces instead of MPEG-TS"
+        elif line.startswith("#EXT-X-BYTERANGE:"):
+            unsupported = "the stream keeps all its pieces in one file"
         elif line == "#EXT-X-ENDLIST":
             ended = True
         elif line and not line.startswith("#"):
@@ -123,7 +177,7 @@ def parse_media(text: str, base: str) -> MediaPlaylist:
             )
             discontinuity = False
     longest = max((s.duration for s in segments), default=0.0)
-    return MediaPlaylist(target or longest or 1.0, segments, ended, encrypted)
+    return MediaPlaylist(target or longest or 1.0, segments, ended, unsupported)
 
 
 def safe_url(url: str) -> str:
@@ -144,10 +198,16 @@ class Downloader:
         self.bits_per_sec: Optional[float] = None
         self.resumed = 0
         self.retries = 0
+        self.cut_until = 0.0  # a test outage ends at this monotonic time
         self._partial_url = ""
         self._partial = bytearray()
 
+    def _check_cut(self) -> None:
+        if time.monotonic() < self.cut_until:
+            raise ConnectionError("test outage")
+
     def _open(self, url: str, offset: int = 0):
+        self._check_cut()
         if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
             raise ValueError("only http and https sources are allowed")
         headers = {"User-Agent": "streamstitch-box"}
@@ -205,6 +265,7 @@ class Downloader:
             began, start_size = time.monotonic(), len(self._partial)
             try:
                 while chunk := resp.read1(READ_CHUNK):
+                    self._check_cut()
                     self._partial += chunk
                     if len(self._partial) > MAX_SEGMENT_BYTES:
                         raise ValueError("segment is too large")
@@ -245,6 +306,8 @@ class Published:
     body: bytes
     slate: bool
     discontinuity: bool
+    original: bytes = b""
+    clock: tuple[Optional[float], Optional[float]] = (None, None)  # error before and after repair, seconds
 
 
 @dataclass
@@ -287,6 +350,8 @@ class StadiumBox:
         self.shared = _Shared()
         self.layout: Optional[Layout] = None
         self.quality: Optional[int] = None
+        self._step_up_after = 0.0
+        self._behind_since: Optional[float] = None
         self._format: Optional[slate_maker.MediaFormat] = None
         self._format_tried = False
         self._slates: dict[int, bytes] = {}
@@ -298,6 +363,10 @@ class StadiumBox:
         self._filler: Optional[SilenceFiller] = None
         self._next_seq = 0
         self._was_slate = False
+        self._elapsed = 0.0
+        self._clock_start: Optional[tuple[int, int]] = None
+        self._test_jump_due = False
+        self._test_shift = 0
         self._replay_slots = threading.BoundedSemaphore(REPLAY_ENCODERS)
         self._threads = [
             threading.Thread(target=self._run, args=(work,), daemon=True) for work in (self._pull, self._publish)
@@ -342,6 +411,8 @@ class StadiumBox:
                 if not variants:
                     url, text = self.net.text(self.settings.origin)
                     variants = parse_master(text, url) or [Variant(0, url)]
+                    if has_separate_audio(text):
+                        self._event("sound", "This stream sends its sound separately, so there may be no sound")
                     current = variants[len(variants) // 2]
                 chosen = self._choose_variant(variants, current)
                 if chosen != current:
@@ -358,15 +429,15 @@ class StadiumBox:
                 backoff = min(BACKOFF_MAX_S, backoff * 2)
                 continue
             backoff = BACKOFF_FIRST_S
-            if playlist.encrypted:
-                raise RuntimeError("the stream is encrypted, which the box does not support")
+            if playlist.unsupported:
+                raise RuntimeError(f"{playlist.unsupported}, which the box does not support")
             if not playlist.segments:
                 self._stop.wait(min(1.0, self._target / 2))
                 continue
             self._target = playlist.target
 
             first, last = playlist.segments[0].seq, playlist.segments[-1].seq
-            if next_seq is not None and last + 1 < next_seq:
+            if next_seq is not None and self._has_restarted(last, next_seq):
                 self._event("restart", "The camera feed restarted. Following the new feed.")
                 next_seq, spliced = None, True
             if next_seq is None:
@@ -392,6 +463,20 @@ class StadiumBox:
                 continue
             if self._fetch_into_queue(todo[0], spliced):
                 next_seq, spliced = todo[0].seq + 1, False
+
+    def _has_restarted(self, last: int, next_seq: int) -> bool:
+        """True when the source began a new count, not when one server is a little behind."""
+        behind = next_seq - 1 - last
+        if behind <= 0:
+            self._behind_since = None
+            return False
+        now = time.monotonic()
+        if self._behind_since is None:
+            self._behind_since = now
+        restarted = behind > STALE_SEGMENTS or now - self._behind_since > STALE_PATIENCE * self._target
+        if restarted:
+            self._behind_since = None
+        return restarted
 
     def _start_seq(self, playlist: MediaPlaylist) -> int:
         if playlist.ended:
@@ -425,8 +510,19 @@ class StadiumBox:
         speed = self.net.bits_per_sec
         if speed is None or len(variants) == 1:
             return current
-        fitting = [v for v in variants if v.bandwidth <= speed * VARIANT_HEADROOM]
-        return fitting[-1] if fitting else variants[0]
+        fitting = [v for v in variants if v.bandwidth <= speed * STEP_UP_SHARE]
+        best = fitting[-1] if fitting else variants[0]
+        now = time.monotonic()
+        if best.bandwidth < current.bandwidth:
+            with self.shared.lock:
+                healthy = self._queued_seconds() >= self.settings.delay * HEALTHY_BUFFER_SHARE
+            enough = speed * STEP_DOWN_SHARE
+            if current.bandwidth <= enough or (healthy and current.bandwidth * FAR_TOO_SLOW_SHARE <= speed):
+                return current
+            self._step_up_after = now + STEP_UP_WAIT_S
+        elif now < self._step_up_after:
+            return current
+        return best
 
     def _fetch_into_queue(self, seg: SourceSegment, spliced: bool) -> bool:
         """Download one segment into the queue; False means try again later."""
@@ -548,10 +644,16 @@ class StadiumBox:
 
     def _emit(self, raw: bytes, duration: float, *, slate: bool, spliced: bool) -> float:
         spliced = spliced or slate != self._was_slate
-        jumps_before = self._fixer.stats.jumps
+        if not slate:
+            raw = self._add_test_jump(raw)
+        stats = self._fixer.stats
+        jumps_before, offset_before = stats.jumps, stats.final_offset
         fixed = self._fixer.push(raw) + self._fixer.flush()
         # Joins made by the box itself also move the clock; they are not camera faults.
-        jumps = 0 if spliced else self._fixer.stats.jumps - jumps_before
+        jumps = 0 if spliced else stats.jumps - jumps_before
+        if jumps:
+            moved = tsfix._signed_delta(offset_before, stats.final_offset) / TICKS_PER_SEC
+            self._event("repair", f"Repaired a time jump of {moved:+.1f} s")
         body = self._joiner.join(fixed, spliced)
         if self._filler:
             body = self._filler.fill(body)
@@ -560,7 +662,18 @@ class StadiumBox:
             self._was_slate = slate
             sh = self.shared
             sh.counters.jumps_repaired += jumps
-            sh.ring.append(Published(self._next_seq, duration, body, slate, spliced and self._next_seq > 0))
+            sh.ring.append(
+                Published(
+                    self._next_seq,
+                    duration,
+                    body,
+                    slate,
+                    spliced and self._next_seq > 0,
+                    b"" if slate else raw,
+                    self._clock_error(raw, body, slate),
+                )
+            )
+            self._elapsed += duration
             self._next_seq += 1
             sh.state = "holding" if slate else "on_air"
             if slate:
@@ -572,8 +685,56 @@ class StadiumBox:
             self._event("back", "Live picture is back")
         return duration
 
+    def _add_test_jump(self, raw: bytes) -> bytes:
+        """Damage the incoming stream on request, so a repair can be watched live."""
+        faults = []
+        if self._test_shift:
+            faults.append({"kind": "jump", "at_packet": 0, "delta_ticks": self._test_shift})
+        if self._test_jump_due:
+            self._test_jump_due = False
+            middle = len(raw) // 188 // 2
+            faults.append({"kind": "jump", "at_packet": middle, "delta_ticks": TEST_JUMP_S * TICKS_PER_SEC})
+            self._test_shift += TEST_JUMP_S * TICKS_PER_SEC
+        return chaos.inject_faults(raw, faults) if faults else raw
+
+    def _clock_error(self, raw: bytes, body: bytes, slate: bool) -> tuple[Optional[float], Optional[float]]:
+        """How far the video clock is from real time, before and after repair."""
+        if self.layout is None or self.layout.video_pid is None:
+            return (None, None)
+        before = None if slate else first_video_ticks(raw, self.layout.video_pid)
+        after = first_video_ticks(body, self.layout.video_pid)
+        if self._clock_start is None:
+            if before is None or after is None:
+                return (None, None)
+            self._clock_start = (before - int(self._elapsed * TICKS_PER_SEC), after - int(self._elapsed * TICKS_PER_SEC))
+
+        def error(ticks: Optional[int], start: int) -> Optional[float]:
+            if ticks is None:
+                return None
+            return round(tsfix._signed_delta(start % (1 << 33), ticks) / TICKS_PER_SEC - self._elapsed, 2)
+
+        return (error(before, self._clock_start[0]), error(after, self._clock_start[1]))
+
+    def test_fault(self, kind: str) -> None:
+        """Break the incoming stream on purpose: "jump" or "cut"."""
+        if kind == "jump":
+            self._test_jump_due = True
+            self._event("test", f"Test: adding a {TEST_JUMP_S} s time jump to the incoming stream")
+        elif kind == "cut":
+            self.net.cut_until = time.monotonic() + TEST_CUT_S
+            self._event("test", f"Test: cutting the network for {TEST_CUT_S} s")
+        else:
+            raise ValueError("unknown test")
+
     def _trim_ring(self) -> None:
         ring = self.shared.ring
+        kept = 0.0
+        for item in reversed(ring):
+            if kept >= ORIGINAL_KEEP_S:
+                if not item.original:
+                    break
+                item.original = b""
+            kept += item.duration
         seconds = sum(p.duration for p in ring)
         size = sum(len(p.body) for p in ring)
         while len(ring) > LIVE_WINDOW + 2 and (
@@ -639,6 +800,22 @@ class StadiumBox:
             have += p.duration
         return cut_clip(b"".join(p.body for p in reversed(picked)), self.layout, seconds, ago)
 
+    def original_ts(self, seconds: float) -> bytes:
+        """The last seconds exactly as they arrived, before any repair."""
+        with self.shared.lock:
+            ring = list(self.shared.ring)
+        picked: list[bytes] = []
+        have = 0.0
+        for item in reversed(ring):
+            if have >= seconds:
+                break
+            picked.append(item.original)
+            have += item.duration
+        data = b"".join(reversed(picked))
+        if not data:
+            raise ValueError("no live video has arrived yet")
+        return data
+
     def replay_mp4(self, seconds: float, ago: float = 0.0) -> bytes:
         clip = self.replay_ts(seconds, ago)
         with self._replay_slots, tempfile.TemporaryDirectory(prefix="stadium-replay-") as tmp:
@@ -665,6 +842,7 @@ class StadiumBox:
                 "downloads_resumed": self.net.resumed,
                 "download_retries": self.net.retries,
                 **vars(sh.counters),
+                "clock": [p.clock for p in list(sh.ring)[-CLOCK_POINTS:]],
                 "events": list(sh.events)[::-1],
             }
 
@@ -681,63 +859,80 @@ def _query_number(query: dict[str, list[str]], name: str, default: float, low: f
     return value
 
 
+@dataclass(frozen=True)
+class Reply:
+    status: int
+    body: bytes
+    ctype: str
+    headers: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def text(cls, status: int, message: str, *headers: tuple[str, str]) -> "Reply":
+        return cls(status, f"{message}\n".encode(), "text/plain; charset=utf-8", headers)
+
+
+def respond(box: StadiumBox, target: str) -> Reply:
+    """Answer a GET for the box. The Studio server uses this too."""
+    parts = urllib.parse.urlsplit(target)
+    path = parts.path
+    if path == "/status.json":
+        return Reply(200, json.dumps(box.status()).encode(), "application/json")
+    if path == "/live/index.m3u8":
+        playlist = box.playlist()
+        if playlist is None:
+            return Reply.text(503, "not on air yet", ("Retry-After", "1"))
+        return Reply(200, playlist.encode(), "application/vnd.apple.mpegurl")
+    if path.startswith("/live/seg_") and path.endswith(".ts"):
+        number = path[len("/live/seg_") : -3]
+        body = box.segment(int(number)) if number.isascii() and number.isdigit() and len(number) < 12 else None
+        return Reply.text(404, "not in the buffer") if body is None else Reply(200, body, "video/mp2t")
+    if path in ("/replay.mp4", "/replay.ts", "/original.ts"):
+        return _clip_reply(box, path, urllib.parse.parse_qs(parts.query))
+    return Reply.text(404, "not found")
+
+
+def _clip_reply(box: StadiumBox, path: str, query: dict[str, list[str]]) -> Reply:
+    longest = box.settings.buffer
+    try:
+        seconds = _query_number(query, "seconds", 10, 1, longest)
+        if path == "/original.ts":
+            return Reply(200, box.original_ts(seconds), "video/mp2t")
+        ago = _query_number(query, "ago", 0, 0, longest)
+        if path == "/replay.ts":
+            return Reply(200, box.replay_ts(seconds, ago), "video/mp2t")
+        return Reply(200, box.replay_mp4(seconds, ago), "video/mp4")
+    except ValueError as exc:
+        return Reply.text(400, str(exc))
+    except (OSError, subprocess.SubprocessError):
+        return Reply.text(500, "could not build the replay")
+
+
+def send_reply(handler: http.server.BaseHTTPRequestHandler, reply: Reply) -> None:
+    handler.send_response(reply.status)
+    handler.send_header("Content-Type", reply.ctype)
+    handler.send_header("Content-Length", str(len(reply.body)))
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    for key, value in reply.headers:
+        handler.send_header(key, value)
+    handler.end_headers()
+    try:
+        handler.wfile.write(reply.body)
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # the viewer left
+
+
 def make_handler(box: StadiumBox):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _send(self, status: int, body: bytes, ctype: str, **headers: str) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+        def end_headers(self) -> None:
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            for key, value in headers.items():
-                self.send_header(key.replace("_", "-"), value)
-            self.end_headers()
-            try:
-                self.wfile.write(body)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # the viewer left
+            super().end_headers()
 
         def do_GET(self) -> None:
-            parts = urllib.parse.urlsplit(self.path)
-            path = parts.path
-            if path == "/":
-                self._send(200, WEB_PAGE.read_bytes(), "text/html; charset=utf-8")
-            elif path == "/status.json":
-                self._send(200, json.dumps(box.status()).encode(), "application/json")
-            elif path == "/live/index.m3u8":
-                text = box.playlist()
-                if text is None:
-                    self._send(503, b"not on air yet\n", "text/plain", Retry_After="1")
-                else:
-                    self._send(200, text.encode(), "application/vnd.apple.mpegurl")
-            elif path.startswith("/live/seg_") and path.endswith(".ts"):
-                number = path[len("/live/seg_") : -3]
-                body = box.segment(int(number)) if number.isascii() and number.isdigit() and len(number) < 12 else None
-                if body is None:
-                    self._send(404, b"not in the buffer\n", "text/plain")
-                else:
-                    self._send(200, body, "video/mp2t")
-            elif path in ("/replay.mp4", "/replay.ts"):
-                self._replay(path, urllib.parse.parse_qs(parts.query))
-            else:
-                self._send(404, b"not found\n", "text/plain")
-
-        def _replay(self, path: str, query: dict[str, list[str]]) -> None:
-            longest = box.settings.buffer
-            try:
-                seconds = _query_number(query, "seconds", 10, 1, longest)
-                ago = _query_number(query, "ago", 0, 0, longest)
-                if path.endswith(".ts"):
-                    self._send(200, box.replay_ts(seconds, ago), "video/mp2t")
-                else:
-                    self._send(200, box.replay_mp4(seconds, ago), "video/mp4")
-            except ValueError as exc:
-                self._send(400, f"{exc}\n".encode(), "text/plain")
-            except (OSError, subprocess.SubprocessError):
-                self._send(500, b"could not build the replay\n", "text/plain")
+            page = PAGE_FILES.get(urllib.parse.urlsplit(self.path).path)
+            send_reply(self, Reply(200, page[0].read_bytes(), page[1]) if page else respond(box, self.path))
 
     return Handler
 

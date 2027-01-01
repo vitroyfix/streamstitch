@@ -29,6 +29,9 @@
             <span>Inspector &amp; Repair</span>
             <span class="tab-count" id="tab-fault-count" hidden>0</span>
           </button>
+          <button type="button" role="tab" id="tab-live" aria-controls="panel-live" aria-selected="false" tabindex="-1">
+            <span>Live Repair</span>
+          </button>
           <button type="button" role="tab" id="tab-vault" aria-controls="panel-vault" aria-selected="false" tabindex="-1">
             <span>PixelVault FEC</span>
           </button>
@@ -60,7 +63,7 @@
 
     <main class="workspace">
       <!-- Enterprise Stream Command Bar -->
-      <section class="command-bar" aria-label="Stream ingestion and actions">
+      <section class="command-bar" id="command-bar" aria-label="Stream ingestion and actions">
         <div class="command-primary">
           <div class="stream-identity" aria-live="polite">
             <div class="stream-title-row">
@@ -72,7 +75,7 @@
 
           <div class="toolbar">
             <button class="btn" id="btn-open" type="button">Open Stream…</button>
-            <input id="file-input" type="file" accept=".ts,.m2ts,.mp4,.png,video/mp2t" multiple hidden />
+            <input id="file-input" type="file" accept=".ts,.m2ts,.mp4,.png,.m3u8,.m3u,video/mp2t" multiple hidden />
             <button class="btn btn-primary" id="btn-heal" type="button" disabled>
               <span class="btn-indicator" aria-hidden="true"></span>
               Repair &amp; Remux
@@ -310,6 +313,82 @@
       </div>
 
       <!-- TAB 2: PIXELVAULT FEC -->
+      <div class="tab-panel" role="tabpanel" id="panel-live" aria-labelledby="tab-live" hidden>
+        <article class="panel">
+          <div class="panel-head">
+            <div class="scope-title-group">
+              <h2 class="panel-title">Live Repair</h2>
+              <span class="live-state" id="live-state" role="status">Not running</span>
+              <span class="live-note" id="live-note">Paste a live link and press Start.</span>
+            </div>
+          </div>
+          <div class="lab-body">
+            <form class="field-row" id="live-form">
+              <input class="text-input" id="live-url" type="url" required aria-label="Live stream link" placeholder="https://…/index.m3u8" />
+              <button class="btn btn-primary" type="submit">Start</button>
+              <button class="btn" id="btn-live-stop" type="button" disabled>Stop</button>
+            </form>
+            <div class="toolbar">
+              <span class="group-label">Try</span>
+              <button class="btn btn-chip" type="button" data-live-link="https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8">DW News</button>
+              <button class="btn btn-chip" type="button" data-live-link="https://live-hls-apps-aje-fa.getaj.net/AJE/index.m3u8">Al Jazeera</button>
+              <button class="btn btn-chip" type="button" data-live-link="https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8">Tears of Steel (film)</button>
+            </div>
+          </div>
+        </article>
+
+        <div class="deck-grid">
+          <article class="panel">
+            <div class="panel-head"><h3 class="panel-title">Playing now, repaired</h3></div>
+            <div class="video-shell">
+              <video id="live-video" muted autoplay controls playsinline hidden></video>
+              <span class="video-placeholder" id="live-placeholder">The repaired stream plays here</span>
+            </div>
+            <div class="live-actions toolbar">
+              <span class="group-label">Break it on purpose</span>
+              <button class="btn btn-small btn-fault" type="button" data-live-test="jump" disabled>Add a 64 s time jump</button>
+              <button class="btn btn-small btn-fault" type="button" data-live-test="cut" disabled>Cut the network for 20 s</button>
+            </div>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h3 class="panel-title">Instant replay</h3><span class="live-note" id="live-replay-note" role="status"></span></div>
+            <div class="video-shell">
+              <video id="live-replay" controls playsinline hidden></video>
+              <span class="video-placeholder" id="live-replay-placeholder">Pick how far back to go</span>
+            </div>
+            <div class="live-actions toolbar">
+              <button class="btn btn-small" type="button" data-replay="10" disabled>Last 10 s</button>
+              <button class="btn btn-small" type="button" data-replay="20" disabled>Last 20 s</button>
+              <button class="btn btn-small" type="button" data-replay="30" disabled>Last 30 s</button>
+              <a class="btn btn-small" id="live-replay-save" download="replay.mp4" hidden>Save</a>
+            </div>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div class="scope-title-group">
+              <h3 class="panel-title">Video clock</h3>
+              <span class="live-key" data-side="before">As it arrives</span>
+              <span class="live-key" data-side="after">After repair</span>
+            </div>
+            <button class="btn btn-small btn-ok" id="btn-live-capture" type="button" disabled>Open the last 20 s in the other tools</button>
+          </div>
+          <canvas class="live-clock" id="live-clock" role="img" aria-label="Video clock error before and after repair"></canvas>
+        </article>
+
+        <div class="deck-grid">
+          <article class="panel">
+            <div class="panel-head"><h3 class="panel-title">Health</h3></div>
+            <dl class="live-facts" id="live-facts"></dl>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><h3 class="panel-title">What happened</h3></div>
+            <ul class="live-events" id="live-events"></ul>
+          </article>
+        </div>
+      </div>
+
       <div class="tab-panel" role="tabpanel" id="panel-vault" aria-labelledby="tab-vault" hidden>
         <article class="panel">
           <div class="panel-head">
@@ -432,6 +511,7 @@
 
     <div class="status-toast" id="toast" role="status" aria-live="polite"></div>
 
+    <script src="/vendor/hls.light.min.js"></script>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

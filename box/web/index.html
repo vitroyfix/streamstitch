@@ -40,8 +40,8 @@
   <div class="grid">
     <div class="card">
       <h2>What viewers see</h2>
-      <video id="live" muted autoplay playsinline controls hidden></video>
-      <p class="dim" id="live-note" hidden>This browser cannot play live HLS by itself. Open this link in VLC or Safari:<br><span id="live-url"></span></p>
+      <video id="live" muted autoplay playsinline controls></video>
+      <p class="dim">Same stream for VLC, OBS or other players: <span id="live-url"></span></p>
     </div>
     <div class="card">
       <h2>Instant replay (<span id="kept">0</span> s kept)</h2>
@@ -56,15 +56,15 @@
     <div class="card"><h2>What happened</h2><ul id="events"></ul></div>
   </div>
 </main>
-<script>
+<script src="/vendor/hls.light.min.js"></script>
+<script type="module">
+import { attachLive } from "/live-player.js";
 const $ = (id) => document.getElementById(id);
 const STATES = {
   starting: ["STARTING", "warn"], on_air: ["ON AIR", "ok"], holding: ["SIGNAL LOST", "bad"],
   ended: ["ENDED", "warn"], failed: ["BOX STOPPED", "bad"],
 };
 const LIVE_SEGMENTS_FIRST = 3; // players need a few segments before they start well
-const HOLE_REACH_S = 0.5;
-let lastLiveTime = -1;
 let liveStarted = false, clipUrl = null;
 
 function showStatus(s) {
@@ -96,37 +96,12 @@ function showStatus(s) {
     return li;
   }));
   if (!liveStarted && s.live_segments >= LIVE_SEGMENTS_FIRST) startLive();
-  else if ($("live").error || stuckAtHole()) playLive(); // a player that gave up gets a fresh start
 }
 
 function startLive() {
   liveStarted = true;
-  const url = new URL("/live/index.m3u8", location.href).href;
-  $("live-url").textContent = url;
-  if ($("live").canPlayType("application/vnd.apple.mpegurl")) {
-    $("live").hidden = false;
-    playLive();
-  } else {
-    $("live-note").hidden = false;
-  }
-}
-
-function playLive() {
-  $("live").src = "/live/index.m3u8";
-  $("live").play().catch(() => {});
-}
-
-// Browsers can stop for good at a short hole in the sound or picture. A pause
-// by the user is left alone, because it is not next to a hole.
-function stuckAtHole() {
-  const { currentTime: now, buffered } = $("live");
-  const moved = now !== lastLiveTime;
-  lastLiveTime = now;
-  if (moved) return false;
-  for (let i = 0; i + 1 < buffered.length; i++) {
-    if (Math.abs(buffered.end(i) - now) < HOLE_REACH_S) return true;
-  }
-  return false;
+  $("live-url").textContent = new URL("/live/index.m3u8", location.href).href;
+  attachLive($("live"), "/live/index.m3u8");
 }
 
 async function poll() {

@@ -1,3 +1,4 @@
+import { initLive, linkFromPlaylist, startLive } from "/live.js";
 import { loadStreamstitchWasm } from "/wasm-bridge.js";
 
 const state = {
@@ -42,7 +43,7 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
-const TABS = ["repair", "vault", "stego"];
+const TABS = ["repair", "live", "vault", "stego"];
 const SIDES = ["before", "after"];
 const SCOPE_PAD = { top: 24, right: 24, bottom: 30, left: 66 };
 const FAULT_LEAD_IN_SEC = 3;
@@ -122,6 +123,7 @@ function selectTab(name) {
     $(`tab-${t}`).tabIndex = selected ? 0 : -1;
     $(`panel-${t}`).hidden = !selected;
   }
+  $("command-bar").hidden = name === "live"; // its buttons act on an opened file
   if (name === "repair") {
     requestAnimationFrame(drawScope);
   }
@@ -1462,6 +1464,17 @@ async function readStreamFile(file) {
 
 async function handleFiles(fileList) {
   const files = [...fileList];
+  const playlist = files.find((f) => /\.m3u8?$/i.test(f.name));
+  if (playlist) {
+    try {
+      const link = linkFromPlaylist(await playlist.text());
+      selectTab("live");
+      await startLive(link);
+    } catch (err) {
+      showToast(`Could not open playlist: ${err.message}`);
+    }
+    return;
+  }
   if (!files.length || !state.wasm) return;
   const buffers = [];
   try {
@@ -1897,6 +1910,14 @@ async function boot() {
   }
   applyTheme(savedTheme, false);
   wireEvents();
+  initLive({
+    showToast,
+    openBytes: (bytes, name) => {
+      loadBytesIntoStudio(bytes, name);
+      selectTab("repair");
+      showToast("Captured as it arrived. Press Repair & Remux, or use the other tabs.");
+    },
+  });
   const t0 = performance.now();
   try {
     state.wasm = await loadStreamstitchWasm("/wasm/stream_wasm.wasm");

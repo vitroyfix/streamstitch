@@ -77,6 +77,16 @@ make web
 # → open http://127.0.0.1:8080
 ```
 
+### Live Repair (in the Studio)
+
+Open the Studio's **Live Repair** tab and paste an HLS link, or open an `.m3u8` file that contains one:
+
+- The Studio server runs the Stadium Box, so the stream is repaired while it plays.
+- It plays in any modern browser, including Firefox, through the bundled [hls.js](https://github.com/video-dev/hls.js) player (Apache-2.0, `web/vendor/`).
+- A graph compares the video clock as it arrives and after repair.
+- Two buttons break the stream on purpose (a 64 s time jump, a 20 s network cut) so the repair can be seen.
+- One button opens the last 20 s, unrepaired, in the Inspector, PixelVault and Frame Stego tabs.
+
 ### Live HLS Edge Proxy
 
 Self-healing HTTP/1.1 HLS proxy in Python (`proxy/python/hls_proxy.py`) and zero-dependency Rust (`proxy-rust`) built on the constant-memory streaming `TsFixer`:
@@ -255,7 +265,7 @@ python3 box/python/stadium_box.py --origin https://example.com/live/index.m3u8 -
 # 10 s, ending 30 s ago: http://127.0.0.1:8095/replay.mp4?seconds=10&ago=30
 ```
 
-It has no login, so it listens on this computer only. Use `--host` to open it to a network you trust. It needs an unencrypted HLS source with H.264 video in MPEG-TS segments; the card and replay also expect AAC sound or none.
+It has no login, so it listens on this computer only. Use `--host` to open it to a network you trust. It needs an unencrypted HLS source with H.264 video in MPEG-TS segments; the card and replay also expect AAC sound or none. Sound sent as a separate track is not carried. If a source's segments do not start on a keyframe, the picture can break up for a moment after a quality change or a lost piece.
 
 ### Rust CLIs
 
@@ -375,6 +385,8 @@ notes/              debugging log and format notes
 
 ## Known limitations
 
+- When a time jump falls in the middle of a picture, a PCR (master clock) value sent before the next picture can keep the old error. Browsers and ffmpeg ignore it; a hardware receiver may not.
+
 - `tsfix` keeps one shared offset across all PIDs. A jump detected on one PID shifts every PID by the same amount.
 - On a cold start (no samples yet on any PID), only a large backward step counts as a jump. The first forward step sets the typical step.
 - The v1 `TIKTIKPX` PNG carrier has no encryption or FEC; use PixelVault v2 (`TIKTIKV2` via `encode-rust vault-pack` or the Web Studio) for Reed-Solomon error correction and ChaCha20 + HMAC-SHA256 authentication.
@@ -434,6 +446,7 @@ Each item is ticked only once it runs and its tests pass.
 
 **Stadium Box (Phase 7)**
 - [x] Bad-network recovery, signal-lost card, instant replay and crew page in Python (`box/python/stadium_box.py`, `tests/test_stadium_box.py`)
+- [x] Live Repair tab in the Studio (`web/live.js`, `web/live_api.py`, `tests/test_live_api.py`)
 - [ ] Rust port
 - [ ] Direct camera input (SRT/RTMP), without an HLS source in between
 
